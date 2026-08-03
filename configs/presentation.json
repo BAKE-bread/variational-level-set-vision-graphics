@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "render": {
+    "resolution": 768,
+    "samples": 64,
+    "minimum_mean_linear_luminance": 0.06,
+    "maximum_mean_linear_luminance": 0.55,
+    "minimum_luminance_span": 0.20
+  },
+  "camera": {
+    "focal_length_mm": 58.0,
+    "azimuth_degrees": -45.0,
+    "elevation_degrees": 22.0,
+    "framing_margin": 1.12
+  },
+  "world": {
+    "color": [0.012, 0.018, 0.030],
+    "strength": 0.18
+  },
+  "ground": {
+    "color": [0.028, 0.038, 0.058],
+    "roughness": 0.72,
+    "radius_factor": 3.4,
+    "thickness_factor": 0.035
+  },
+  "lights": [
+    {
+      "name": "GVLS_Presentation_Key",
+      "offset": [2.20, -1.55, 2.55],
+      "color": [1.00, 0.92, 0.82],
+      "energy": 1050.0,
+      "size_factor": 1.65
+    },
+    {
+      "name": "GVLS_Presentation_Fill",
+      "offset": [-1.90, -0.90, 1.20],
+      "color": [0.58, 0.74, 1.00],
+      "energy": 420.0,
+      "size_factor": 2.10
+    },
+    {
+      "name": "GVLS_Presentation_Rim",
+      "offset": [-0.45, 2.20, 2.25],
+      "color": [0.72, 0.84, 1.00],
+      "energy": 850.0,
+      "size_factor": 1.35
+    }
+  ],
+  "turntable": {
+    "frames": 72,
+    "fps": 24
+  }
+}

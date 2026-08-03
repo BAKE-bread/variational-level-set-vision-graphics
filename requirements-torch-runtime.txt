@@ -1,0 +1,7 @@
+filelock==3.29.4
+typing-extensions==4.16.0
+setuptools==83.0.0
+sympy==1.13.1
+networkx==3.6.1
+Jinja2==3.1.6
+fsspec==2026.7.0
