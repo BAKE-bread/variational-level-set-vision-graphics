@@ -11,6 +11,7 @@ from torch import Tensor, nn
 
 from gvls.errors import ContractError
 from gvls_next.hash_grid import HashGridConfig, HashGridEncoder
+from gvls_next.pbr_field import PBRFieldConfig, PBRMaterialAndLightingField
 
 # Regular tetrahedron unit direction vectors for isotropic 4-point finite differences
 _TETRA_DIRS = (
@@ -83,6 +84,8 @@ class NeuralSDFConfig:
     init_sphere_radius: float = 0.5
     init_deviation: float = 0.3
     max_inv_s: float = 2000.0
+    enable_pbr: bool = False
+    pbr_num_sg_lobes: int = 16
 
     def __post_init__(self) -> None:
         if not 16 <= self.sdf_hidden_dim <= 256:
@@ -184,6 +187,18 @@ class NeuralVariationalSDF(nn.Module):
         # Learnable NeuS inverse standard deviation: inv_s = exp(10 * deviation)
         self.deviation = nn.Parameter(
             torch.tensor(self.config.init_deviation, dtype=torch.float32)
+        )
+
+        # Optional inverse-rendering PBR material + SG environment lighting field
+        self.pbr_field: PBRMaterialAndLightingField | None = (
+            PBRMaterialAndLightingField(
+                PBRFieldConfig(
+                    geo_feature_dim=self.config.geo_feature_dim,
+                    num_sg_lobes=self.config.pbr_num_sg_lobes,
+                )
+            )
+            if self.config.enable_pbr
+            else None
         )
 
     @property
@@ -320,3 +335,55 @@ class NeuralVariationalSDF(nn.Module):
             # Median across hemisphere suppresses specular highlights for clean albedo
             out[start:stop] = torch.median(samples, dim=0).values
         return out
+
+    def forward_pbr(
+        self,
+        points: Tensor,
+        normals: Tensor,
+        ray_dirs: Tensor,
+        geo_feat: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return (shaded_srgb [N,3], albedo_linear [N,3], roughness [N,1], metallic [N,1])."""
+
+        if self.pbr_field is None:
+            raise ContractError("PBR field is not enabled on this model")
+        _, coords_m11 = self.normalize_coords(points)
+        albedo, roughness, metallic = self.pbr_field.predict_materials(
+            coords_m11, geo_feat
+        )
+        shaded_srgb = self.pbr_field.shade_pbr(
+            albedo,
+            roughness,
+            metallic,
+            normals,
+            -ray_dirs,
+        )
+        return shaded_srgb, albedo, roughness, metallic
+
+    @torch.no_grad()
+    def query_pbr_attributes(
+        self,
+        points: Tensor,
+        *,
+        chunk_size: int = 32768,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Query linear albedo [N,3], roughness [N,1], metallic [N,1] on mesh vertices."""
+
+        if self.pbr_field is None:
+            raise ContractError("PBR field is not enabled on this model")
+        device = self.bounds.device
+        pts = points.to(device)
+        n = pts.shape[0]
+        albedo_out = torch.empty((n, 3), dtype=torch.float32, device=device)
+        rough_out = torch.empty((n, 1), dtype=torch.float32, device=device)
+        metal_out = torch.empty((n, 1), dtype=torch.float32, device=device)
+        for start in range(0, n, chunk_size):
+            stop = min(start + chunk_size, n)
+            p_c = pts[start:stop]
+            _, coords_m11 = self.normalize_coords(p_c)
+            _, geo = self.forward_sdf_and_features(p_c)
+            a, r, m = self.pbr_field.predict_materials(coords_m11, geo)
+            albedo_out[start:stop] = a
+            rough_out[start:stop] = r
+            metal_out[start:stop] = m
+        return albedo_out, rough_out, metal_out

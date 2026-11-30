@@ -16,12 +16,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from gvls.io.atomic import canonical_json_bytes, write_bytes_fsync  # noqa: E402
+from gvls_next.csg_v2 import (  # noqa: E402
+    CylinderPrimitive,
+    SmoothCSGCommand,
+    SpherePrimitiveV2,
+    TorusPrimitive,
+)
 from gvls_next.mesh_cg import (  # noqa: E402
     apply_csg_edit_on_asset,
+    apply_smooth_csg_on_asset,
     default_csg_commands_for_scene,
     export_asset_bundle,
     extract_colored_asset,
+    linear_to_srgb_np,
 )
+from gvls_next.model import NeuralSDFConfig  # noqa: E402
 from gvls_next.occupancy import OccupancyGrid  # noqa: E402
 from gvls_next.renderer import NeuralNeuSRenderer  # noqa: E402
 from gvls_next.trainer import (  # noqa: E402
@@ -68,6 +77,7 @@ def evaluate_and_render_comparisons(
         np.linspace(0, len(view_ids) - 1, min(num_visual_views, len(view_ids)), dtype=np.int64).tolist()
     )
     panels: list[np.ndarray] = []
+    pbr_panels: list[np.ndarray] = []
 
     for pos, vid in enumerate(view_ids):
         o, d, gt_rgb, gt_a, h, w = val_data.view_rays(vid, stride=eval_stride)
@@ -96,13 +106,21 @@ def evaluate_and_render_comparisons(
             background=1.0,
             tolerance_px=2.0 / float(eval_stride),
         )
+        if "pbr_rgb" in out:
+            pbr_m = compute_view_metrics(
+                out["pbr_rgb"].cpu().numpy(),
+                pred_sil,
+                gt_rgb_np,
+                gt_a_np,
+                background=1.0,
+                tolerance_px=2.0 / float(eval_stride),
+            )
+            metrics["pbr_psnr"] = pbr_m["psnr"]
         per_view.append({"view_id": int(vid), **metrics})
 
         if pos in visual_indices:
             gt_comp = gt_rgb_np * gt_a_np + 1.0 * (1.0 - gt_a_np)
-            # Visualize outward normal on white background
             nrm_vis = (0.5 * pred_nrm + 0.5) * pred_sil + 1.0 * (1.0 - pred_sil)
-            # Silhouette error map: grey=TP, white=TN, red=FP, blue=FN
             pm = pred_sil[..., 0] >= 0.5
             gm = gt_a_np[..., 0] >= 0.5
             err_vis = np.ones((h, w, 3), dtype=np.float32) * 0.94
@@ -112,9 +130,38 @@ def evaluate_and_render_comparisons(
             strip = np.concatenate((gt_comp, pred_rgb, nrm_vis, err_vis), axis=1)
             panels.append(strip)
 
+            if "pbr_rgb" in out:
+                pbr_rgb_np = out["pbr_rgb"].cpu().numpy()
+                alb_srgb = (
+                    linear_to_srgb_np(out["pbr_albedo"].cpu().numpy()) * pred_sil
+                    + 1.0 * (1.0 - pred_sil)
+                )
+                rgh_vis = (
+                    np.repeat(out["pbr_roughness"].cpu().numpy(), 3, axis=-1) * pred_sil
+                    + 1.0 * (1.0 - pred_sil)
+                )
+                mtl_vis = (
+                    np.repeat(out["pbr_metallic"].cpu().numpy(), 3, axis=-1) * pred_sil
+                    + 1.0 * (1.0 - pred_sil)
+                )
+                pbr_panels.append(
+                    np.concatenate(
+                        (gt_comp, pbr_rgb_np, alb_srgb, rgh_vis, mtl_vis),
+                        axis=1,
+                    )
+                )
+
     if panels:
         grid = np.concatenate(panels, axis=0)
         _save_u8_png(output_dir / "val_comparison_grid.png", grid)
+    if pbr_panels:
+        _save_u8_png(
+            output_dir / "pbr_decomposition_grid.png",
+            np.concatenate(pbr_panels, axis=0),
+        )
+    if model.pbr_field is not None:
+        env = model.pbr_field.render_env_map(128, 256).cpu().numpy()
+        _save_u8_png(output_dir / "learned_env_map.png", env)
 
     summary = {
         "evaluated_view_count": len(per_view),
@@ -139,6 +186,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--scene", required=True, help="Scene name under dataset root")
     parser.add_argument(
+        "--dataset-type",
+        choices=("nerf", "dtu"),
+        default="nerf",
+    )
+    parser.add_argument(
         "--dataset-root",
         type=Path,
         default=PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
@@ -152,8 +204,12 @@ def main() -> int:
     parser.add_argument("--ray-batch-size", type=int, default=2048)
     parser.add_argument("--train-image-size", type=int, default=800)
     parser.add_argument("--mesh-resolution", type=int, default=256)
+    parser.add_argument("--newton-steps", type=int, default=3)
     parser.add_argument("--eval-views", type=int, default=25)
+    parser.add_argument("--enable-pbr", action="store_true")
+    parser.add_argument("--disable-patch-ncc", action="store_true")
     parser.add_argument("--with-csg-edit", action="store_true")
+    parser.add_argument("--with-smooth-csg", action="store_true")
     parser.add_argument("--resume-export-only", type=Path, default=None)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
@@ -175,6 +231,9 @@ def main() -> int:
             ray_batch_size=args.ray_batch_size,
             train_image_size=args.train_image_size,
             eval_interval=max(1000, args.iterations // 5),
+            enable_patch_ncc=not args.disable_patch_ncc,
+            dataset_type=args.dataset_type,
+            model_config=NeuralSDFConfig(enable_pbr=args.enable_pbr),
         )
         trainer = NeuralSDFTrainer(
             scene_dir,
@@ -183,10 +242,9 @@ def main() -> int:
             device=args.device,
         )
         print(
-            f"=== Training gvls_next on '{args.scene}' | "
-            f"adaptive bounds=[-{trainer.bounds_info.half_extent:.2f}, +{trainer.bounds_info.half_extent:.2f}]^3 "
-            f"(obj min={np.round(trainer.bounds_info.object_min, 3)}, "
-            f"max={np.round(trainer.bounds_info.object_max, 3)}) ===",
+            f"=== Training gvls_next ({args.dataset_type}, pbr={args.enable_pbr}, "
+            f"ncc={not args.disable_patch_ncc}) on '{args.scene}' | "
+            f"bounds=[-{trainer.bounds_info.half_extent:.2f}, +{trainer.bounds_info.half_extent:.2f}]^3 ===",
             flush=True,
         )
         train_summary = trainer.train(log_interval=500)
@@ -196,7 +254,6 @@ def main() -> int:
             eval_split_views=args.eval_views,
             eval_stride=2,
         )
-        # Reload best checkpoint if available for mesh export
         best_ckpt = out_dir / "best.safetensors"
         if best_ckpt.is_file():
             model, _ = load_neural_checkpoint(best_ckpt, device=args.device)
@@ -204,13 +261,15 @@ def main() -> int:
             model = trainer.model
 
     print(
-        f"=== Extracting watertight {args.mesh_resolution}^3 mesh & neural albedo ===",
+        f"=== Extracting watertight {args.mesh_resolution}^3 mesh "
+        f"(newton_steps={args.newton_steps}, pbr={model.pbr_field is not None}) ===",
         flush=True,
     )
     asset = extract_colored_asset(
         model,
         resolution=args.mesh_resolution,
         seal_small_cavities=True,
+        newton_refine_steps=args.newton_steps,
     )
     assets_dir = out_dir / "assets"
     recon_report = export_asset_bundle(
@@ -220,7 +279,55 @@ def main() -> int:
     )
 
     edit_report: dict[str, Any] | None = None
-    if args.with_csg_edit:
+    if args.with_smooth_csg:
+        print("=== Applying smooth-boolean CG CSG (fillet cylinder/torus) + DRLSE ===", flush=True)
+        vmin = asset.mesh.vertices.min(axis=0)
+        vmax = asset.mesh.vertices.max(axis=0)
+        ctr = 0.5 * (vmin + vmax)
+        ext = vmax - vmin
+        px = float(ctr[0])
+        py = float(vmin[1] + 0.22 * ext[1])
+        pz = float(vmin[2] + 0.08 * ext[2])
+        smooth_cmds = (
+            SmoothCSGCommand(
+                operation="smooth_union",
+                primitive=CylinderPrimitive(
+                    center=(px, py, pz + 0.11),
+                    radius=0.20,
+                    half_height=0.11,
+                ),
+                smooth_k=0.04,
+            ),
+            SmoothCSGCommand(
+                operation="smooth_union",
+                primitive=TorusPrimitive(
+                    center=(px, py, pz + 0.21),
+                    major_radius=0.16,
+                    minor_radius=0.045,
+                ),
+                smooth_k=0.025,
+            ),
+            SmoothCSGCommand(
+                operation="smooth_difference",
+                primitive=SpherePrimitiveV2(
+                    center=(px, py, pz + 0.25),
+                    radius=0.14,
+                ),
+                smooth_k=0.02,
+            ),
+        )
+        edited_asset, edit_audit = apply_smooth_csg_on_asset(
+            asset,
+            smooth_cmds,
+            device=args.device,
+        )
+        edit_report = export_asset_bundle(
+            edited_asset,
+            assets_dir,
+            stem=f"{args.scene}_edited",
+            extra_report={"csg_edit_audit": edit_audit},
+        )
+    elif args.with_csg_edit:
         print("=== Applying audited high-res CSG + DRLSE repair ===", flush=True)
         commands = default_csg_commands_for_scene(args.scene, asset.mesh)
         edited_asset, edit_audit = apply_csg_edit_on_asset(

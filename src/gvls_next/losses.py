@@ -16,7 +16,7 @@ from gvls_next.renderer import NeuralRenderOutput
 
 @dataclass(frozen=True, slots=True)
 class VariationalLossWeights:
-    """Loss weights balancing photometric fidelity, silhouettes, and SDF quality."""
+    """Loss weights balancing photometric fidelity, MVS NCC, PBR, and SDF quality."""
 
     rgb: float = 1.0
     silhouette_bce: float = 0.25
@@ -24,6 +24,10 @@ class VariationalLossWeights:
     drlse: float = 0.025
     curvature: float = 0.0005
     box_boundary: float = 1.0
+    free_space: float = 0.06
+    orientation: float = 0.02
+    patch_ncc: float = 0.06
+    pbr_rgb: float = 0.50
 
     def __post_init__(self) -> None:
         for val in (
@@ -33,6 +37,10 @@ class VariationalLossWeights:
             self.drlse,
             self.curvature,
             self.box_boundary,
+            self.free_space,
+            self.orientation,
+            self.patch_ncc,
+            self.pbr_rgb,
         ):
             if not math.isfinite(val) or val < 0.0:
                 raise ContractError("loss weights must be finite non-negative floats")
@@ -47,6 +55,10 @@ class VariationalLossResult:
     drlse: Tensor
     curvature: Tensor
     box_boundary: Tensor
+    free_space: Tensor
+    orientation: Tensor
+    patch_ncc: Tensor
+    pbr_rgb: Tensor
 
     def as_floats(self) -> dict[str, float]:
         return {
@@ -57,6 +69,10 @@ class VariationalLossResult:
             "drlse": float(self.drlse.detach().cpu()),
             "curvature": float(self.curvature.detach().cpu()),
             "box_boundary": float(self.box_boundary.detach().cpu()),
+            "free_space": float(self.free_space.detach().cpu()),
+            "orientation": float(self.orientation.detach().cpu()),
+            "patch_ncc": float(self.patch_ncc.detach().cpu()),
+            "pbr_rgb": float(self.pbr_rgb.detach().cpu()),
         }
 
 
@@ -105,19 +121,52 @@ def compute_variational_loss(
     weights: VariationalLossWeights,
     fd_epsilon: float,
     curvature_scale: float = 1.0,
+    patch_ncc_loss: Tensor | None = None,
     global_eikonal_samples: int = 1024,
     boundary_samples: int = 256,
     generator: torch.Generator | None = None,
 ) -> VariationalLossResult:
-    """Evaluate joint photometric + silhouette + Eikonal + DRLSE + curvature energy."""
+    """Evaluate joint photometric + MVS NCC + PBR + free-space + Eikonal + DRLSE energy."""
 
     device = render.rgb.device
+    zero = torch.tensor(0.0, dtype=torch.float32, device=device)
+
     # Composite GT RGBA over the exact same per-ray random background
     gt_composited = target_rgb * target_alpha + background * (1.0 - target_alpha)
     rgb_loss = functional.smooth_l1_loss(render.rgb, gt_composited, beta=0.1)
 
+    pbr_loss = (
+        functional.smooth_l1_loss(render.pbr_rgb, gt_composited, beta=0.1)
+        if render.pbr_rgb is not None
+        else zero
+    )
+    if model.pbr_field is not None and render.pbr_rgb is not None:
+        pbr_loss = pbr_loss + model.pbr_field.regularization_loss(render.pbr_roughness)
+
     pred_sil = render.silhouette.clamp(1e-6, 1.0 - 1e-6)
     sil_loss = functional.binary_cross_entropy(pred_sil, target_alpha)
+
+    # Free-space carving on background rays (anti-sticking / anti-webbing in thin gaps!)
+    bg_mask = (target_alpha[:, 0] < 0.05) & render.valid
+    if bool(bg_mask.any()):
+        free_margin = 0.015 * model.half_extent
+        free_space_loss = torch.mean(
+            torch.square(functional.relu(free_margin - render.ray_min_sdf[bg_mask]))
+        )
+    else:
+        free_space_loss = zero
+
+    # Ref-NeRF / NeuS normal orientation penalty (forbids inverted back-facing dimples!)
+    if render.active_grad.shape[0] > 0:
+        unit_n = functional.normalize(render.active_grad, dim=-1, eps=1e-8)
+        dot_dn = torch.sum(render.active_ray_dirs * unit_n, dim=-1, keepdim=True)
+        orient_loss = torch.mean(
+            render.active_weights.detach() * torch.square(functional.relu(dot_dn))
+        )
+    else:
+        orient_loss = zero
+
+    ncc_val = patch_ncc_loss if patch_ncc_loss is not None else zero
 
     # Sample additional random interior points for global Eikonal/DRLSE stability
     bmin = model.bounds[0]
@@ -152,7 +201,11 @@ def compute_variational_loss(
 
     total = (
         weights.rgb * rgb_loss
+        + weights.pbr_rgb * pbr_loss
         + weights.silhouette_bce * sil_loss
+        + weights.free_space * free_space_loss
+        + weights.orientation * orient_loss
+        + weights.patch_ncc * ncc_val
         + weights.eikonal * eikonal_loss
         + weights.drlse * drlse_loss
         + (weights.curvature * curvature_scale) * curv_loss
@@ -166,4 +219,8 @@ def compute_variational_loss(
         drlse=drlse_loss,
         curvature=curv_loss,
         box_boundary=box_loss,
+        free_space=free_space_loss,
+        orientation=orient_loss,
+        patch_ncc=ncc_val,
+        pbr_rgb=pbr_loss,
     )

@@ -27,6 +27,12 @@ class NeuralRenderOutput:
     active_grad: Tensor  # float32[M, 3] finite-diff gradient at active midpoints
     active_laplacian: Tensor  # float32[M, 1] discrete Laplacian at active midpoints
     active_weights: Tensor  # float32[M, 1] rendering weights at active midpoints
+    active_ray_dirs: Tensor  # float32[M, 3] ray directions at active midpoints
+    ray_min_sdf: Tensor  # float32[N, 1] minimum SDF along each ray (for free-space carving)
+    pbr_rgb: Tensor | None = None  # float32[N, 3] composited PBR GGX shaded RGB
+    pbr_albedo: Tensor | None = None  # float32[N, 3] expected linear albedo
+    pbr_roughness: Tensor | None = None  # float32[N, 1] expected roughness
+    pbr_metallic: Tensor | None = None  # float32[N, 1] expected metallic
 
 
 def ray_aabb_intersection(
@@ -210,6 +216,28 @@ class NeuralNeuSRenderer:
         silhouette_full = torch.zeros((n_rays, 1), dtype=torch.float32, device=device)
         depth_full = torch.zeros((n_rays, 1), dtype=torch.float32, device=device)
         normal_full = torch.zeros((n_rays, 3), dtype=torch.float32, device=device)
+        ray_min_sdf_full = torch.full((n_rays, 1), 1.0, dtype=torch.float32, device=device)
+        use_pbr = model.pbr_field is not None
+        pbr_surface_full = (
+            torch.zeros((n_rays, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_albedo_full = (
+            torch.zeros((n_rays, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_rough_full = (
+            torch.zeros((n_rays, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_metal_full = (
+            torch.zeros((n_rays, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
 
         if hit_indices.numel() == 0:
             empty1 = torch.zeros((0, 1), dtype=torch.float32, device=device)
@@ -225,6 +253,12 @@ class NeuralNeuSRenderer:
                 active_grad=empty3,
                 active_laplacian=empty1,
                 active_weights=empty1,
+                active_ray_dirs=empty3,
+                ray_min_sdf=ray_min_sdf_full,
+                pbr_rgb=bg if use_pbr else None,
+                pbr_albedo=pbr_albedo_full,
+                pbr_roughness=pbr_rough_full,
+                pbr_metallic=pbr_metal_full,
             )
 
         o_hit = origins[hit_indices]
@@ -316,6 +350,26 @@ class NeuralNeuSRenderer:
         n_intervals = n_pts_per_ray - 1
         surface_rgb_h = torch.zeros((n_hit, 3), dtype=torch.float32, device=device)
         normal_h = torch.zeros((n_hit, 3), dtype=torch.float32, device=device)
+        pbr_rgb_h = (
+            torch.zeros((n_hit, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_alb_h = (
+            torch.zeros((n_hit, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_rgh_h = (
+            torch.zeros((n_hit, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_mtl_h = (
+            torch.zeros((n_hit, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
 
         if active_indices.numel() > 0:
             ray_idx = torch.div(active_indices, n_intervals, rounding_mode="floor")
@@ -346,11 +400,29 @@ class NeuralNeuSRenderer:
             )
             surface_rgb_h.index_add_(0, ray_idx, active_w * active_colors)
             normal_h.index_add_(0, ray_idx, active_w * unit_normals)
+            if (
+                use_pbr
+                and pbr_rgb_h is not None
+                and pbr_alb_h is not None
+                and pbr_rgh_h is not None
+                and pbr_mtl_h is not None
+            ):
+                p_rgb, p_alb, p_rgh, p_mtl = model.forward_pbr(
+                    mid_pts,
+                    unit_normals,
+                    active_dirs,
+                    mid_geo,
+                )
+                pbr_rgb_h.index_add_(0, ray_idx, active_w * p_rgb)
+                pbr_alb_h.index_add_(0, ray_idx, active_w * p_alb)
+                pbr_rgh_h.index_add_(0, ray_idx, active_w * p_rgh)
+                pbr_mtl_h.index_add_(0, ray_idx, active_w * p_mtl)
         else:
             active_sdf = torch.zeros((0, 1), dtype=torch.float32, device=device)
             active_grad = torch.zeros((0, 3), dtype=torch.float32, device=device)
             active_laplacian = torch.zeros((0, 1), dtype=torch.float32, device=device)
             active_w = torch.zeros((0, 1), dtype=torch.float32, device=device)
+            active_dirs = torch.zeros((0, 3), dtype=torch.float32, device=device)
 
         normal_h = functional.normalize(normal_h, dim=-1, eps=1e-8)
         normal_h = torch.where(
@@ -363,10 +435,31 @@ class NeuralNeuSRenderer:
         silhouette_full[hit_indices] = silhouette_h
         depth_full[hit_indices] = depth_h
         normal_full[hit_indices] = normal_h
+        ray_min_sdf_full[hit_indices] = sdf_ray.min(dim=1, keepdim=True).values
 
         composited_rgb = (
             surface_rgb_full + (1.0 - silhouette_full) * bg
         ).clamp(0.0, 1.0)
+
+        pbr_comp: Tensor | None = None
+        if (
+            use_pbr
+            and pbr_surface_full is not None
+            and pbr_albedo_full is not None
+            and pbr_rough_full is not None
+            and pbr_metal_full is not None
+            and pbr_rgb_h is not None
+            and pbr_alb_h is not None
+            and pbr_rgh_h is not None
+            and pbr_mtl_h is not None
+        ):
+            pbr_surface_full[hit_indices] = pbr_rgb_h
+            pbr_albedo_full[hit_indices] = pbr_alb_h
+            pbr_rough_full[hit_indices] = pbr_rgh_h
+            pbr_metal_full[hit_indices] = pbr_mtl_h
+            pbr_comp = (
+                pbr_surface_full + (1.0 - silhouette_full) * bg
+            ).clamp(0.0, 1.0)
 
         return NeuralRenderOutput(
             rgb=composited_rgb,
@@ -379,6 +472,12 @@ class NeuralNeuSRenderer:
             active_grad=active_grad,
             active_laplacian=active_laplacian,
             active_weights=active_w,
+            active_ray_dirs=active_dirs,
+            ray_min_sdf=ray_min_sdf_full,
+            pbr_rgb=pbr_comp,
+            pbr_albedo=pbr_albedo_full,
+            pbr_roughness=pbr_rough_full,
+            pbr_metallic=pbr_metal_full,
         )
 
     @torch.no_grad()
@@ -405,6 +504,28 @@ class NeuralNeuSRenderer:
         dep_out = torch.empty((total, 1), dtype=torch.float32, device=device)
         nrm_out = torch.empty((total, 3), dtype=torch.float32, device=device)
 
+        use_pbr = model.pbr_field is not None
+        pbr_rgb_out = (
+            torch.empty((total, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_alb_out = (
+            torch.empty((total, 3), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_rgh_out = (
+            torch.empty((total, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+        pbr_mtl_out = (
+            torch.empty((total, 1), dtype=torch.float32, device=device)
+            if use_pbr
+            else None
+        )
+
         for start in range(0, total, chunk_size):
             stop = min(start + chunk_size, total)
             out = self.render_rays(
@@ -421,10 +542,37 @@ class NeuralNeuSRenderer:
             sil_out[start:stop] = out.silhouette
             dep_out[start:stop] = out.depth
             nrm_out[start:stop] = out.normal
+            if (
+                use_pbr
+                and pbr_rgb_out is not None
+                and pbr_alb_out is not None
+                and pbr_rgh_out is not None
+                and pbr_mtl_out is not None
+                and out.pbr_rgb is not None
+                and out.pbr_albedo is not None
+                and out.pbr_roughness is not None
+                and out.pbr_metallic is not None
+            ):
+                pbr_rgb_out[start:stop] = out.pbr_rgb
+                pbr_alb_out[start:stop] = out.pbr_albedo
+                pbr_rgh_out[start:stop] = out.pbr_roughness
+                pbr_mtl_out[start:stop] = out.pbr_metallic
 
-        return {
+        result = {
             "rgb": rgb_out.reshape(height, width, 3),
             "silhouette": sil_out.reshape(height, width, 1),
             "depth": dep_out.reshape(height, width, 1),
             "normal": nrm_out.reshape(height, width, 3),
         }
+        if (
+            use_pbr
+            and pbr_rgb_out is not None
+            and pbr_alb_out is not None
+            and pbr_rgh_out is not None
+            and pbr_mtl_out is not None
+        ):
+            result["pbr_rgb"] = pbr_rgb_out.reshape(height, width, 3)
+            result["pbr_albedo"] = pbr_alb_out.reshape(height, width, 3)
+            result["pbr_roughness"] = pbr_rgh_out.reshape(height, width, 1)
+            result["pbr_metallic"] = pbr_mtl_out.reshape(height, width, 1)
+        return result

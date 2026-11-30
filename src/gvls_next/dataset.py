@@ -14,6 +14,7 @@ from torch import Tensor
 
 from gvls.data.nerf_synthetic import load_scene_split
 from gvls.errors import ContractError
+from gvls_next.patch_ncc import precompute_neighbor_views
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,9 @@ class RayColorBatch:
     rgb: Tensor  # float32[N, 3] in [0, 1] sRGB (straight, unpremultiplied)
     alpha: Tensor  # float32[N, 1] in [0, 1]
     is_boundary: Tensor  # bool[N]
+    view_ids: Tensor | None = None  # int64[N]
+    ys: Tensor | None = None  # int64[N]
+    xs: Tensor | None = None  # int64[N]
 
 
 class RGBASceneDataset:
@@ -83,8 +87,21 @@ class RGBASceneDataset:
             c2w_list.append(np.asarray(frame["transform_matrix"], dtype=np.float32))
 
         self.c2w = torch.from_numpy(np.stack(c2w_list, axis=0)).to(self.device)
+        k_single = np.array(
+            [[focal, 0.0, self.cx], [0.0, focal, self.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float32,
+        )
+        self.intrinsics = torch.from_numpy(
+            np.broadcast_to(k_single, (self.view_count, 3, 3)).copy()
+        ).to(self.device)
         # Keep uint8 on GPU (100 x 800 x 800 x 4 = 256 MB) and unpack per batch
         self.rgba_u8 = torch.from_numpy(np.stack(rgba_list, axis=0)).to(self.device)
+
+        rgb_f = self.rgba_u8[..., :3].to(torch.float32) / 255.0
+        self.gray_images = (
+            0.299 * rgb_f[..., 0] + 0.587 * rgb_f[..., 1] + 0.114 * rgb_f[..., 2]
+        ).unsqueeze(1).contiguous()
+        self.neighbor_views = precompute_neighbor_views(self.c2w, k_neighbors=3)
 
         # Precompute silhouette boundary pixels (alpha transition ring) for focused sampling
         alpha_f = self.rgba_u8[..., 3].to(torch.float32) / 255.0
@@ -216,6 +233,9 @@ class RGBASceneDataset:
             rgb=rgb,
             alpha=alpha,
             is_boundary=is_boundary,
+            view_ids=view_ids,
+            ys=ys,
+            xs=xs,
         )
 
     def view_rays(

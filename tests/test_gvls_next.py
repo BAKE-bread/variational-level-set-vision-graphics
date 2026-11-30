@@ -10,10 +10,18 @@ import numpy as np
 import torch
 
 from gvls.geometry.csg import EditCommand, SpherePrimitive
+from gvls_next.csg_v2 import (
+    CylinderPrimitive,
+    SmoothCSGCommand,
+    TorusPrimitive,
+    apply_smooth_csg_and_repair,
+)
+from gvls_next.dtu_dataset import decompose_dtu_projection
 from gvls_next.hash_grid import HashGridConfig, HashGridEncoder
 from gvls_next.losses import VariationalLossWeights, compute_variational_loss
 from gvls_next.mesh_cg import (
     apply_csg_edit_on_asset,
+    apply_smooth_csg_on_asset,
     build_upright_glb_bytes,
     export_asset_bundle,
     extract_colored_asset,
@@ -21,6 +29,7 @@ from gvls_next.mesh_cg import (
 )
 from gvls_next.model import NeuralSDFConfig, NeuralVariationalSDF, encode_sh_degree3
 from gvls_next.occupancy import OccupancyGrid
+from gvls_next.patch_ncc import compute_patch_ncc_loss, precompute_neighbor_views
 from gvls_next.renderer import NeuralNeuSRenderer
 from gvls_next.trainer import load_neural_checkpoint, save_neural_checkpoint
 
@@ -192,3 +201,161 @@ def test_mesh_extraction_csg_upright_glb_and_checkpoint_roundtrip(
     assert Path(rep["glb_path"]).is_file()
     assert Path(rep["ply_path"]).is_file()
     assert rep["glb_coordinate_convention"] == "gltf_y_up_from_z_up"
+
+
+def test_pbr_field_newton_projection_smooth_csg_and_color1_glb(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    bounds = torch.tensor([[-1.2, -1.2, -1.2], [1.2, 1.2, 1.2]], dtype=torch.float32)
+    cfg = NeuralSDFConfig(
+        hash_grid=HashGridConfig(
+            num_levels=4,
+            min_resolution=8,
+            max_resolution=32,
+            features_per_level=2,
+            log2_hashmap_size=12,
+        ),
+        sdf_hidden_dim=32,
+        sdf_num_layers=2,
+        geo_feature_dim=16,
+        color_hidden_dim=32,
+        color_num_layers=2,
+        init_sphere_radius=0.5,
+        enable_pbr=True,
+        pbr_num_sg_lobes=8,
+    )
+    model = NeuralVariationalSDF(bounds, cfg)
+    assert model.pbr_field is not None
+
+    # Render with PBR + verify env map preview
+    renderer = NeuralNeuSRenderer(
+        coarse_samples=16,
+        importance_samples_1=8,
+        importance_samples_2=8,
+        base_fine_samples=8,
+    )
+    origins = torch.tensor([[0.0, 0.0, 2.4], [0.1, 0.0, 2.4]], dtype=torch.float32)
+    dirs = torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=torch.float32)
+    bg = torch.ones((2, 3), dtype=torch.float32)
+    out = renderer.render_rays(model, origins, dirs, background=bg, perturb=False)
+    assert out.pbr_rgb is not None
+    assert out.pbr_albedo is not None
+    assert out.pbr_roughness is not None
+    assert out.pbr_metallic is not None
+    env = model.pbr_field.render_env_map(16, 32)
+    assert env.shape == (16, 32, 3)
+
+    # Extract with Newton zero-level projection & PBR attributes
+    asset = extract_colored_asset(model, resolution=36, newton_refine_steps=2)
+    assert asset.pbr_roughness is not None
+    assert asset.pbr_metallic is not None
+    assert asset.neural_zero_residual_after is not None
+    assert asset.neural_zero_residual_before is not None
+    assert asset.neural_zero_residual_after <= asset.neural_zero_residual_before + 1e-4
+
+    # Smooth-boolean CSG (Cylinder + Torus fillet) preserves watertightness & PBR
+    scmds = (
+        SmoothCSGCommand(
+            operation="smooth_union",
+            primitive=CylinderPrimitive(center=(0.35, 0.0, 0.0), radius=0.18, half_height=0.22),
+            smooth_k=0.05,
+        ),
+        SmoothCSGCommand(
+            operation="smooth_difference",
+            primitive=TorusPrimitive(center=(0.35, 0.0, 0.15), major_radius=0.14, minor_radius=0.05),
+            smooth_k=0.03,
+        ),
+    )
+    edited, audit = apply_smooth_csg_on_asset(asset, scmds, device="cpu")
+    assert edited.topology.watertight
+    assert edited.pbr_roughness is not None
+    assert len(audit["commands"]) == 2
+
+    # Verify GLB contains both COLOR_0 and COLOR_1
+    glb = build_upright_glb_bytes(
+        edited.mesh,
+        edited.vertex_colors_linear,
+        pbr_roughness=edited.pbr_roughness,
+        pbr_metallic=edited.pbr_metallic,
+    )
+    json_len = struct.unpack_from("<I", glb, 12)[0]
+    tree = json.loads(glb[20 : 20 + json_len].decode("utf-8"))
+    attrs = tree["meshes"][0]["primitives"][0]["attributes"]
+    assert "COLOR_0" in attrs and "COLOR_1" in attrs
+
+    # Verify direct smooth CSG tensor API
+    repaired_phi, _ = apply_smooth_csg_and_repair(
+        torch.from_numpy(asset.sdf.phi.copy()),
+        bounds,
+        scmds[:1],
+        drlse_repair=False,
+    )
+    assert repaired_phi.shape == asset.sdf.phi.shape
+
+    # Save & reload PBR checkpoint
+    ckpt, _ = save_neural_checkpoint(model, None, tmp_path / "pbr_ckpt", name="pbr")
+    reloaded, _ = load_neural_checkpoint(ckpt, device="cpu")
+    assert reloaded.pbr_field is not None
+
+
+def test_patch_ncc_and_dtu_krt_decomposition() -> None:
+    # Build two synthetic cameras at 20 deg separation looking at a textured plane
+    c2w0 = np.eye(4, dtype=np.float32)
+    c2w0[:3, 3] = np.array([0.0, 0.0, 2.5], dtype=np.float32)
+    ang = np.deg2rad(18.0)
+    rot = np.array(
+        [
+            [np.cos(ang), 0.0, np.sin(ang)],
+            [0.0, 1.0, 0.0],
+            [-np.sin(ang), 0.0, np.cos(ang)],
+        ],
+        dtype=np.float32,
+    )
+    c2w1 = np.eye(4, dtype=np.float32)
+    c2w1[:3, :3] = rot
+    c2w1[:3, 3] = rot @ np.array([0.0, 0.0, 2.5], dtype=np.float32)
+    c2w = torch.from_numpy(np.stack([c2w0, c2w1], axis=0))
+    k_mat = torch.tensor(
+        [[64.0, 0.0, 32.0], [0.0, 64.0, 32.0], [0.0, 0.0, 1.0]],
+        dtype=torch.float32,
+    )[None].expand(2, 3, 3).contiguous()
+    neighbors = precompute_neighbor_views(c2w, k_neighbors=1)
+    assert int(neighbors[0, 0].item()) == 1
+
+    # Textured grayscale image
+    yy, xx = torch.meshgrid(
+        torch.linspace(0.0, 6.0, 64), torch.linspace(0.0, 6.0, 64), indexing="ij"
+    )
+    img = (0.5 + 0.4 * torch.sin(xx) * torch.cos(yy))[None, None].expand(2, 1, 64, 64).contiguous()
+    n_pts = 32
+    vids = torch.zeros(n_pts, dtype=torch.int64)
+    ys = torch.randint(12, 52, (n_pts,))
+    xs = torch.randint(12, 52, (n_pts,))
+    pts = torch.zeros((n_pts, 3), dtype=torch.float32, requires_grad=True)
+    nrms = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32).expand(n_pts, 3).clone().requires_grad_(True)
+    loss = compute_patch_ncc_loss(
+        view_ids=vids,
+        ys=ys,
+        xs=xs,
+        surface_points=pts,
+        surface_normals=nrms,
+        valid_mask=torch.ones(n_pts, dtype=torch.bool),
+        c2w=c2w,
+        intrinsics=k_mat,
+        gray_images=img,
+        neighbor_table=neighbors,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert pts.grad is not None and nrms.grad is not None
+
+    # Verify DTU KRt decomposition exact round-trip
+    k_true = np.array([[800.0, 0.0, 400.0], [0.0, 800.0, 300.0], [0.0, 0.0, 1.0]])
+    r_true = np.eye(3)
+    t_true = np.array([0.0, 0.0, 2.5])
+    w_mat = np.eye(4)
+    w_mat[:3, :3] = k_true @ r_true
+    w_mat[:3, 3] = k_true @ t_true
+    s_mat = np.diag([2.0, 2.0, 2.0, 1.0])
+    c2w_out, k_out = decompose_dtu_projection(w_mat, s_mat)
+    assert np.allclose(k_out, k_true, atol=1e-3)
+    assert np.allclose(c2w_out[:3, 3], np.array([0.0, 0.0, -1.25]), atol=1e-4)

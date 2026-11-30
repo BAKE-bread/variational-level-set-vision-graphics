@@ -18,10 +18,12 @@ from gvls.errors import ContractError
 from gvls.io.atomic import canonical_json_bytes, sha256_file, write_bytes_fsync
 from gvls_next.bounds import AdaptiveSceneBounds, estimate_adaptive_bounds
 from gvls_next.dataset import RGBASceneDataset
+from gvls_next.dtu_dataset import DTUSceneDataset
 from gvls_next.hash_grid import HashGridConfig
 from gvls_next.losses import VariationalLossWeights, compute_variational_loss
 from gvls_next.model import NeuralSDFConfig, NeuralVariationalSDF
 from gvls_next.occupancy import OccupancyGrid
+from gvls_next.patch_ncc import compute_patch_ncc_loss
 from gvls_next.renderer import NeuralNeuSRenderer
 
 
@@ -35,6 +37,7 @@ class TrainConfig:
     lr_hash: float = 1e-2
     lr_mlp: float = 1e-3
     lr_deviation: float = 1e-3
+    lr_pbr: float = 2e-3
     lr_final_factor: float = 0.05
     warmup_iterations: int = 300
     initial_active_levels: float = 4.0
@@ -49,6 +52,9 @@ class TrainConfig:
     seed: int = 3407
     boundary_ray_fraction: float = 0.20
     fg_ray_fraction: float = 0.35
+    enable_patch_ncc: bool = True
+    patch_ncc_start_fraction: float = 0.20
+    dataset_type: str = "nerf"
     loss_weights: VariationalLossWeights = VariationalLossWeights()
     model_config: NeuralSDFConfig = NeuralSDFConfig()
 
@@ -180,6 +186,8 @@ def load_neural_checkpoint(
         init_sphere_radius=float(mc_raw["init_sphere_radius"]),
         init_deviation=float(mc_raw["init_deviation"]),
         max_inv_s=float(mc_raw["max_inv_s"]),
+        enable_pbr=bool(mc_raw.get("enable_pbr", False)),
+        pbr_num_sg_lobes=int(mc_raw.get("pbr_num_sg_lobes", 16)),
     )
     torch_device = torch.device(device)
     bounds = torch.tensor(meta["bounds"], dtype=torch.float32, device=torch_device)
@@ -212,25 +220,58 @@ class NeuralSDFTrainer:
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(self.config.seed)
 
-        self.train_data = RGBASceneDataset(
-            self.scene_dir,
-            "train",
-            image_size=self.config.train_image_size,
-            device=self.device,
-        )
-        self.val_data = RGBASceneDataset(
-            self.scene_dir,
-            "val",
-            image_size=self.config.train_image_size,
-            device=self.device,
-        )
+        self.train_data: RGBASceneDataset | DTUSceneDataset
+        self.val_data: RGBASceneDataset | DTUSceneDataset
+        if self.config.dataset_type == "dtu":
+            self.train_data = DTUSceneDataset(
+                self.scene_dir,
+                "train",
+                target_width=self.config.train_image_size,
+                device=self.device,
+            )
+            self.val_data = DTUSceneDataset(
+                self.scene_dir,
+                "val",
+                target_width=self.config.train_image_size,
+                device=self.device,
+            )
+            half_ext = 1.15
+            occ_np, vh_sdf_np = self.train_data.visual_hull_occupancy(
+                bounds_half_extent=half_ext,
+                resolution=self.config.occupancy_resolution,
+            )
+            bounds_np = np.array(
+                [[-half_ext, -half_ext, -half_ext], [half_ext, half_ext, half_ext]],
+                dtype=np.float32,
+            )
+            self.bounds_info = AdaptiveSceneBounds(
+                bounds=bounds_np,
+                object_min=np.array([-0.9, -0.9, -0.9], dtype=np.float32),
+                object_max=np.array([0.9, 0.9, 0.9], dtype=np.float32),
+                center=np.zeros(3, dtype=np.float32),
+                half_extent=half_ext,
+                visual_hull_occupancy=occ_np,
+                visual_hull_sdf=vh_sdf_np,
+            )
+        else:
+            self.train_data = RGBASceneDataset(
+                self.scene_dir,
+                "train",
+                image_size=self.config.train_image_size,
+                device=self.device,
+            )
+            self.val_data = RGBASceneDataset(
+                self.scene_dir,
+                "val",
+                image_size=self.config.train_image_size,
+                device=self.device,
+            )
+            self.bounds_info = estimate_adaptive_bounds(
+                self.train_data.as_scene_split(),
+                device=self.device,
+                occupancy_resolution=self.config.occupancy_resolution,
+            )
 
-        # Estimate adaptive cubic bounds that enclose the complete object (no clipping!)
-        self.bounds_info = estimate_adaptive_bounds(
-            self.train_data.as_scene_split(),
-            device=self.device,
-            occupancy_resolution=self.config.occupancy_resolution,
-        )
         bounds_t = self.bounds_info.to_tensor(self.device)
         self.model = NeuralVariationalSDF(bounds_t, self.config.model_config).to(
             self.device
@@ -242,28 +283,34 @@ class NeuralSDFTrainer:
         )
         self.renderer = NeuralNeuSRenderer()
 
-        # Pre-fit the SDF coarsely to the visual hull SDF for 120 fast steps
-        # so the zero level set starts inside the true object envelope immediately!
+        # Pre-fit the SDF coarsely to the visual hull SDF for 150 fast steps
         self._warmstart_visual_hull(steps=150)
 
-        self.optimizer = torch.optim.Adam(
-            [
-                {"params": self.model.encoder.parameters(), "lr": self.config.lr_hash},
-                {
-                    "params": list(self.model.sdf_layers.parameters())
-                    + list(self.model.color_layers.parameters()),
-                    "lr": self.config.lr_mlp,
-                },
-                {"params": [self.model.deviation], "lr": self.config.lr_deviation},
-            ],
-            betas=(0.9, 0.99),
-            eps=1e-15,
-        )
+        param_groups: list[dict[str, Any]] = [
+            {"params": self.model.encoder.parameters(), "lr": self.config.lr_hash},
+            {
+                "params": list(self.model.sdf_layers.parameters())
+                + list(self.model.color_layers.parameters()),
+                "lr": self.config.lr_mlp,
+            },
+            {"params": [self.model.deviation], "lr": self.config.lr_deviation},
+        ]
         self._base_lrs = [
             self.config.lr_hash,
             self.config.lr_mlp,
             self.config.lr_deviation,
         ]
+        if self.model.pbr_field is not None:
+            param_groups.append(
+                {"params": self.model.pbr_field.parameters(), "lr": self.config.lr_pbr}
+            )
+            self._base_lrs.append(self.config.lr_pbr)
+
+        self.optimizer = torch.optim.Adam(
+            param_groups,
+            betas=(0.9, 0.99),
+            eps=1e-15,
+        )
         self._generator = torch.Generator(device=self.device)
         self._generator.manual_seed(self.config.seed)
 
@@ -437,6 +484,36 @@ class NeuralSDFTrainer:
                 perturb=True,
                 generator=self._generator,
             )
+
+            # Differentiable Multi-View Patch NCC once coarse geometry settles
+            ncc_loss = None
+            ncc_start = int(self.config.iterations * self.config.patch_ncc_start_fraction)
+            if (
+                self.config.enable_patch_ncc
+                and self.config.loss_weights.patch_ncc > 0.0
+                and step >= ncc_start
+                and batch.view_ids is not None
+                and batch.ys is not None
+                and batch.xs is not None
+            ):
+                surf_pts = batch.origin + batch.direction * render.depth
+                fg_hit = (batch.alpha[:, 0] > 0.9) & (render.silhouette[:, 0] > 0.85)
+                ncc_loss = compute_patch_ncc_loss(
+                    view_ids=batch.view_ids,
+                    ys=batch.ys,
+                    xs=batch.xs,
+                    surface_points=surf_pts,
+                    surface_normals=render.normal,
+                    valid_mask=fg_hit,
+                    c2w=self.train_data.c2w,
+                    intrinsics=self.train_data.intrinsics,
+                    gray_images=self.train_data.gray_images,
+                    neighbor_table=self.train_data.neighbor_views,
+                    patch_radius=2,
+                    max_patches=384,
+                    generator=self._generator,
+                )
+
             loss_res = compute_variational_loss(
                 self.model,
                 render,
@@ -446,6 +523,7 @@ class NeuralSDFTrainer:
                 weights=self.config.loss_weights,
                 fd_epsilon=fd_eps,
                 curvature_scale=curv_scale,
+                patch_ncc_loss=ncc_loss,
                 generator=self._generator,
             )
 
