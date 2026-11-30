@@ -1,0 +1,12 @@
+schema_version: 2
+material:
+  base_color: [0.72, 0.28, 0.045]
+  roughness: 0.62
+  metallic: 0.00
+light:
+  direction_to_light: [0.40, 0.70, 1.00]
+  color: [1.00, 1.00, 1.00]
+  intensity: 2.4
+  ambient_intensity: 0.08
+  gltf_intensity_lux: 1639.2
+background_color: [0.025, 0.032, 0.045]

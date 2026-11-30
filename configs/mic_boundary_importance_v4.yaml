@@ -1,0 +1,41 @@
+schema_version: 2
+dataset:
+  name: nerf_synthetic
+  root: data/raw/nerf_synthetic
+  scenes: [mic]
+  train_image_size: 400
+  evaluation_image_size: 800
+  alpha_threshold: 128
+geometry:
+  sign_convention: negative_inside
+  bounds_min: [-1.2, -1.2, -1.2]
+  bounds_max: [1.2, 1.2, 1.2]
+  initial_resolution: 64
+  initialization_subvoxel_factor: 1
+  projection_chunk_size: 262144
+camera:
+  convention: opengl
+  forward_axis: negative_z
+  pixel_center_offset: 0.5
+runtime:
+  dtype: float32
+  seed: 3407
+training:
+  grid_levels: [64, 128, 192]
+  iterations: [2000, 4000, 8100]
+  ray_batch: 8192
+  sampling_policy: view_natural_boundary_importance_v4
+  samples_uniform: 96
+  samples_importance: 32
+  inverse_sharpness: [16.0, 64.0, 128.0]
+  optimizer: adamw
+  learning_rate: [0.002, 0.001, 0.0005]
+  weight_decay: 0.0
+  gradient_clip_norm: 1.0
+  validation_interval: 100
+loss:
+  silhouette_bce: 1.0
+  boundary_distance: 0.2
+  surface_area: 0.0005
+  drlse: 0.10
+  box_boundary: 10.0
