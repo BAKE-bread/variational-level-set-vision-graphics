@@ -1,0 +1,271 @@
+"""Train, evaluate, extract watertight mesh, CSG-edit, and export one scene with gvls_next."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from gvls.io.atomic import canonical_json_bytes, write_bytes_fsync  # noqa: E402
+from gvls_next.mesh_cg import (  # noqa: E402
+    apply_csg_edit_on_asset,
+    default_csg_commands_for_scene,
+    export_asset_bundle,
+    extract_colored_asset,
+)
+from gvls_next.occupancy import OccupancyGrid  # noqa: E402
+from gvls_next.renderer import NeuralNeuSRenderer  # noqa: E402
+from gvls_next.trainer import (  # noqa: E402
+    NeuralSDFTrainer,
+    TrainConfig,
+    compute_view_metrics,
+    load_neural_checkpoint,
+)
+
+
+def _save_u8_png(path: Path, array_01: np.ndarray) -> None:
+    arr = np.clip(np.rint(array_01 * 255.0), 0.0, 255.0).astype(np.uint8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr).save(path)
+
+
+@torch.no_grad()
+def evaluate_and_render_comparisons(
+    trainer: NeuralSDFTrainer,
+    output_dir: Path,
+    *,
+    num_visual_views: int = 4,
+    eval_split_views: int = 25,
+    eval_stride: int = 2,
+) -> dict[str, Any]:
+    """Evaluate held-out val views and save GT | Pred RGB | Normal | Error comparison strips."""
+
+    model = trainer.model
+    model.eval()
+    renderer = trainer.renderer
+    occupancy = trainer.occupancy
+    val_data = trainer.val_data
+    fd_eps = 2.0 * model.half_extent / 512.0
+
+    view_ids = np.linspace(
+        0,
+        val_data.view_count - 1,
+        min(eval_split_views, val_data.view_count),
+        dtype=np.int64,
+    ).tolist()
+
+    per_view: list[dict[str, Any]] = []
+    visual_indices = set(
+        np.linspace(0, len(view_ids) - 1, min(num_visual_views, len(view_ids)), dtype=np.int64).tolist()
+    )
+    panels: list[np.ndarray] = []
+
+    for pos, vid in enumerate(view_ids):
+        o, d, gt_rgb, gt_a, h, w = val_data.view_rays(vid, stride=eval_stride)
+        out = renderer.render_image(
+            model,
+            o,
+            d,
+            h,
+            w,
+            background_color=(1.0, 1.0, 1.0),
+            occupancy=occupancy,
+            fd_epsilon=fd_eps,
+            chunk_size=4096,
+        )
+        pred_rgb = out["rgb"].cpu().numpy()
+        pred_sil = out["silhouette"].cpu().numpy()
+        pred_nrm = out["normal"].cpu().numpy()
+        gt_rgb_np = gt_rgb.reshape(h, w, 3).cpu().numpy()
+        gt_a_np = gt_a.reshape(h, w, 1).cpu().numpy()
+
+        metrics = compute_view_metrics(
+            pred_rgb,
+            pred_sil,
+            gt_rgb_np,
+            gt_a_np,
+            background=1.0,
+            tolerance_px=2.0 / float(eval_stride),
+        )
+        per_view.append({"view_id": int(vid), **metrics})
+
+        if pos in visual_indices:
+            gt_comp = gt_rgb_np * gt_a_np + 1.0 * (1.0 - gt_a_np)
+            # Visualize outward normal on white background
+            nrm_vis = (0.5 * pred_nrm + 0.5) * pred_sil + 1.0 * (1.0 - pred_sil)
+            # Silhouette error map: grey=TP, white=TN, red=FP, blue=FN
+            pm = pred_sil[..., 0] >= 0.5
+            gm = gt_a_np[..., 0] >= 0.5
+            err_vis = np.ones((h, w, 3), dtype=np.float32) * 0.94
+            err_vis[pm & gm] = np.array([0.75, 0.78, 0.82], dtype=np.float32)
+            err_vis[pm & ~gm] = np.array([0.92, 0.22, 0.22], dtype=np.float32)
+            err_vis[~pm & gm] = np.array([0.18, 0.42, 0.92], dtype=np.float32)
+            strip = np.concatenate((gt_comp, pred_rgb, nrm_vis, err_vis), axis=1)
+            panels.append(strip)
+
+    if panels:
+        grid = np.concatenate(panels, axis=0)
+        _save_u8_png(output_dir / "val_comparison_grid.png", grid)
+
+    summary = {
+        "evaluated_view_count": len(per_view),
+        "eval_resolution": val_data.height // eval_stride,
+        "psnr_mean": float(np.mean([r["psnr"] for r in per_view])),
+        "psnr_median": float(np.median([r["psnr"] for r in per_view])),
+        "silhouette_iou_mean": float(np.mean([r["silhouette_iou"] for r in per_view])),
+        "silhouette_iou_min": float(np.min([r["silhouette_iou"] for r in per_view])),
+        "boundary_f_score_2px_mean": float(
+            np.mean([r["boundary_f_score_2px"] for r in per_view])
+        ),
+        "per_view": per_view,
+    }
+    write_bytes_fsync(
+        output_dir / "val_evaluation.json",
+        canonical_json_bytes(summary),
+    )
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scene", required=True, help="Scene name under dataset root")
+    parser.add_argument(
+        "--dataset-root",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        required=True,
+    )
+    parser.add_argument("--iterations", type=int, default=10000)
+    parser.add_argument("--ray-batch-size", type=int, default=2048)
+    parser.add_argument("--train-image-size", type=int, default=800)
+    parser.add_argument("--mesh-resolution", type=int, default=256)
+    parser.add_argument("--eval-views", type=int, default=25)
+    parser.add_argument("--with-csg-edit", action="store_true")
+    parser.add_argument("--resume-export-only", type=Path, default=None)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    args = parser.parse_args()
+
+    scene_dir = (args.dataset_root / args.scene).resolve(strict=True)
+    out_dir = args.output_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.resume_export_only is not None:
+        model, meta = load_neural_checkpoint(args.resume_export_only, device=args.device)
+        train_summary: dict[str, Any] = {"reloaded_from": str(args.resume_export_only), "meta": meta}
+        val_summary: dict[str, Any] = {}
+        occ = OccupancyGrid(model.bounds, resolution=96)
+        occ.update_from_model(model)
+        _ = NeuralNeuSRenderer()
+    else:
+        cfg = TrainConfig(
+            iterations=args.iterations,
+            ray_batch_size=args.ray_batch_size,
+            train_image_size=args.train_image_size,
+            eval_interval=max(1000, args.iterations // 5),
+        )
+        trainer = NeuralSDFTrainer(
+            scene_dir,
+            out_dir,
+            config=cfg,
+            device=args.device,
+        )
+        print(
+            f"=== Training gvls_next on '{args.scene}' | "
+            f"adaptive bounds=[-{trainer.bounds_info.half_extent:.2f}, +{trainer.bounds_info.half_extent:.2f}]^3 "
+            f"(obj min={np.round(trainer.bounds_info.object_min, 3)}, "
+            f"max={np.round(trainer.bounds_info.object_max, 3)}) ===",
+            flush=True,
+        )
+        train_summary = trainer.train(log_interval=500)
+        val_summary = evaluate_and_render_comparisons(
+            trainer,
+            out_dir,
+            eval_split_views=args.eval_views,
+            eval_stride=2,
+        )
+        # Reload best checkpoint if available for mesh export
+        best_ckpt = out_dir / "best.safetensors"
+        if best_ckpt.is_file():
+            model, _ = load_neural_checkpoint(best_ckpt, device=args.device)
+        else:
+            model = trainer.model
+
+    print(
+        f"=== Extracting watertight {args.mesh_resolution}^3 mesh & neural albedo ===",
+        flush=True,
+    )
+    asset = extract_colored_asset(
+        model,
+        resolution=args.mesh_resolution,
+        seal_small_cavities=True,
+    )
+    assets_dir = out_dir / "assets"
+    recon_report = export_asset_bundle(
+        asset,
+        assets_dir,
+        stem=f"{args.scene}_reconstructed",
+    )
+
+    edit_report: dict[str, Any] | None = None
+    if args.with_csg_edit:
+        print("=== Applying audited high-res CSG + DRLSE repair ===", flush=True)
+        commands = default_csg_commands_for_scene(args.scene, asset.mesh)
+        edited_asset, edit_audit = apply_csg_edit_on_asset(
+            asset,
+            commands,
+            device=args.device,
+        )
+        edit_report = export_asset_bundle(
+            edited_asset,
+            assets_dir,
+            stem=f"{args.scene}_edited",
+            extra_report={"csg_edit_audit": edit_audit},
+        )
+
+    final_payload = {
+        "scene": args.scene,
+        "train_summary": train_summary,
+        "val_evaluation": {
+            k: v for k, v in val_summary.items() if k != "per_view"
+        },
+        "reconstructed_asset": {
+            "glb_path": recon_report["glb_path"],
+            "ply_path": recon_report["ply_path"],
+            "topology": recon_report["topology"],
+            "quality": recon_report["quality"],
+        },
+        "edited_asset": (
+            {
+                "glb_path": edit_report["glb_path"],
+                "ply_path": edit_report["ply_path"],
+                "topology": edit_report["topology"],
+                "quality": edit_report["quality"],
+                "csg_edit_audit": edit_report["csg_edit_audit"],
+            }
+            if edit_report is not None
+            else None
+        ),
+    }
+    write_bytes_fsync(
+        out_dir / "pipeline_report.json",
+        canonical_json_bytes(final_payload),
+    )
+    print(json.dumps(final_payload, indent=2, ensure_ascii=False), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
