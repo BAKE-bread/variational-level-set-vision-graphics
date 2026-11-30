@@ -22,6 +22,7 @@ from gvls_next.csg_v2 import (  # noqa: E402
     SpherePrimitiveV2,
     TorusPrimitive,
 )
+from gvls_next.hash_grid import HashGridConfig  # noqa: E402
 from gvls_next.mesh_cg import (  # noqa: E402
     apply_csg_edit_on_asset,
     apply_smooth_csg_on_asset,
@@ -183,49 +184,61 @@ def evaluate_and_render_comparisons(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--scene", required=True, help="Scene name under dataset root")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Train a neural variational SDF (gvls_next), evaluate held-out views, "
+            "extract a watertight upright GLB/PLY asset, and optionally run CSG editing."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--scene", required=True, help="Scene folder name under --dataset-root (or output stem when using --resume-export-only)")
     parser.add_argument(
         "--dataset-type",
         choices=("nerf", "dtu"),
         default="nerf",
+        help="Input multi-view dataset format",
     )
     parser.add_argument(
         "--dataset-root",
         type=Path,
         default=PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
+        help="Directory containing scene subfolders",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         required=True,
+        help="Directory where checkpoints, evaluation grids, and exported assets are written",
     )
-    parser.add_argument("--iterations", type=int, default=10000)
-    parser.add_argument("--ray-batch-size", type=int, default=2048)
-    parser.add_argument("--train-image-size", type=int, default=800)
-    parser.add_argument("--mesh-resolution", type=int, default=256)
-    parser.add_argument("--newton-steps", type=int, default=3)
-    parser.add_argument("--eval-views", type=int, default=25)
-    parser.add_argument("--enable-pbr", action="store_true")
-    parser.add_argument("--disable-patch-ncc", action="store_true")
-    parser.add_argument("--with-csg-edit", action="store_true")
-    parser.add_argument("--with-smooth-csg", action="store_true")
-    parser.add_argument("--resume-export-only", type=Path, default=None)
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--iterations", type=int, default=6000, help="Number of Adam optimization steps")
+    parser.add_argument("--ray-batch-size", type=int, default=1024, help="Rays sampled per training iteration")
+    parser.add_argument("--train-image-size", type=int, default=800, help="Square training resolution (px) for NeRF Synthetic scenes")
+    parser.add_argument("--hash-max-res", type=int, default=1024, help="Finest multi-resolution hash grid resolution (e.g. 2048 for fine wire-mesh screens)")
+    parser.add_argument("--mesh-resolution", type=int, default=256, help="Cubic Marching Cubes grid resolution for watertight extraction")
+    parser.add_argument("--newton-steps", type=int, default=3, help="Sub-voxel Newton-Raphson projection steps onto phi_theta(x)=0")
+    parser.add_argument("--min-component-area", type=float, default=0.005, help="Prune disconnected components below this surface-area fraction (0 disables pruning)")
+    parser.add_argument("--eval-views", type=int, default=25, help="Number of held-out validation views to evaluate")
+    parser.add_argument("--enable-pbr", action="store_true", help="Jointly optimize inverse PBR (albedo, roughness, metallic) + 16-lobe SG lighting")
+    parser.add_argument("--disable-patch-ncc", action="store_true", help="Disable differentiable 5x5 homography Patch NCC supervision")
+    parser.add_argument("--with-csg-edit", action="store_true", help="Apply standard hard-boolean CSG + DRLSE repair demo after extraction")
+    parser.add_argument("--with-smooth-csg", action="store_true", help="Apply polynomial smooth-boolean CSG (Cylinder/Torus fillet) + DRLSE repair")
+    parser.add_argument("--resume-export-only", type=Path, default=None, help="Reload an existing .safetensors checkpoint and export meshes without retraining")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda", help="Torch execution device")
     args = parser.parse_args()
 
-    scene_dir = (args.dataset_root / args.scene).resolve(strict=True)
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.resume_export_only is not None:
-        model, meta = load_neural_checkpoint(args.resume_export_only, device=args.device)
-        train_summary: dict[str, Any] = {"reloaded_from": str(args.resume_export_only), "meta": meta}
+        ckpt_path = args.resume_export_only.resolve(strict=True)
+        model, meta = load_neural_checkpoint(ckpt_path, device=args.device)
+        train_summary: dict[str, Any] = {"reloaded_from": str(ckpt_path), "meta": meta}
         val_summary: dict[str, Any] = {}
         occ = OccupancyGrid(model.bounds, resolution=96)
         occ.update_from_model(model)
         _ = NeuralNeuSRenderer()
     else:
+        scene_dir = (args.dataset_root / args.scene).resolve(strict=True)
         cfg = TrainConfig(
             iterations=args.iterations,
             ray_batch_size=args.ray_batch_size,
@@ -233,7 +246,10 @@ def main() -> int:
             eval_interval=max(1000, args.iterations // 5),
             enable_patch_ncc=not args.disable_patch_ncc,
             dataset_type=args.dataset_type,
-            model_config=NeuralSDFConfig(enable_pbr=args.enable_pbr),
+            model_config=NeuralSDFConfig(
+                hash_grid=HashGridConfig(max_resolution=args.hash_max_res),
+                enable_pbr=args.enable_pbr,
+            ),
         )
         trainer = NeuralSDFTrainer(
             scene_dir,
@@ -243,7 +259,7 @@ def main() -> int:
         )
         print(
             f"=== Training gvls_next ({args.dataset_type}, pbr={args.enable_pbr}, "
-            f"ncc={not args.disable_patch_ncc}) on '{args.scene}' | "
+            f"ncc={not args.disable_patch_ncc}, hash_max={args.hash_max_res}) on '{args.scene}' | "
             f"bounds=[-{trainer.bounds_info.half_extent:.2f}, +{trainer.bounds_info.half_extent:.2f}]^3 ===",
             flush=True,
         )
@@ -262,7 +278,8 @@ def main() -> int:
 
     print(
         f"=== Extracting watertight {args.mesh_resolution}^3 mesh "
-        f"(newton_steps={args.newton_steps}, pbr={model.pbr_field is not None}) ===",
+        f"(newton_steps={args.newton_steps}, min_comp_area={args.min_component_area}, "
+        f"pbr={model.pbr_field is not None}) ===",
         flush=True,
     )
     asset = extract_colored_asset(
@@ -270,6 +287,7 @@ def main() -> int:
         resolution=args.mesh_resolution,
         seal_small_cavities=True,
         newton_refine_steps=args.newton_steps,
+        min_component_area_fraction=args.min_component_area,
     )
     assets_dir = out_dir / "assets"
     recon_report = export_asset_bundle(

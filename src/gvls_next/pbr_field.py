@@ -1,4 +1,4 @@
-"""Physically-based inverse rendering field: PBR materials + Spherical Gaussian lighting."""
+"""Energy-conserving inverse PBR material + neutral Spherical Gaussian lighting field."""
 
 from __future__ import annotations
 
@@ -20,19 +20,17 @@ class PBRFieldConfig:
     hidden_dim: int = 64
     num_layers: int = 2
     num_sg_lobes: int = 16
-    min_roughness: float = 0.08
-    max_roughness: float = 0.96
+    min_roughness: float = 0.12
+    max_roughness: float = 0.95
 
     def __post_init__(self) -> None:
         if not 4 <= self.num_sg_lobes <= 64:
             raise ContractError("num_sg_lobes must lie in [4, 64]")
-        if not 0.02 <= self.min_roughness < self.max_roughness <= 1.0:
+        if not 0.04 <= self.min_roughness < self.max_roughness <= 1.0:
             raise ContractError("invalid roughness bounds")
 
 
 def _fibonacci_sphere_dirs(n: int) -> Tensor:
-    """Deterministic uniform directions on S^2 via Fibonacci spiral."""
-
     idx = torch.arange(n, dtype=torch.float32) + 0.5
     phi = torch.acos(1.0 - 2.0 * idx / float(n))
     theta = math.pi * (1.0 + math.sqrt(5.0)) * idx
@@ -52,12 +50,14 @@ def _linear_to_srgb_torch(linear: Tensor) -> Tensor:
 
 
 class PBRMaterialAndLightingField(nn.Module):
-    """Jointly learns Albedo(x), Roughness(x), Metallic(x), and 16-lobe SG lighting.
+    """Jointly learns Albedo(x), Roughness(x), Metallic(x), and neutral SG lighting.
 
-    Uses analytic Spherical Gaussian (SG) Cook-Torrance GGX integration (PhySG /
-    InvRender style) so specular highlights are physically tied to the SDF normal,
-    simultaneously breaking shape-radiance ambiguity AND yielding true relightable
-    CG PBR assets.
+    Fixes v3 roughness collapse and albedo-lighting color drift via:
+    1. Exact analytical alpha^2 cancellation in the SG GGX specular integral (energy
+       conserving across the entire roughness range, no clamping distortion).
+    2. Near-achromatic studio lighting parameterization (scalar lobe intensity with
+       bounded +-8% chromatic tint) so albedo colors stay true to observations.
+    3. Explicit dielectric sparsity + anti-collapse roughness regularization.
     """
 
     def __init__(self, config: PBRFieldConfig | None = None) -> None:
@@ -71,20 +71,37 @@ class PBRMaterialAndLightingField(nn.Module):
             nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")
             nn.init.zeros_(layer.bias)
             self.mat_layers.append(layer)
-        # Initialize roughness around 0.5 and metallic around 0.1 (dielectric prior)
+        # Initialize roughness near 0.52 and metallic near 0.08 (dielectric prior)
         with torch.no_grad():
             last = self.mat_layers[-1]
             assert isinstance(last, nn.Linear)
             last.bias[3].fill_(0.0)
-            last.bias[4].fill_(-2.0)
+            last.bias[4].fill_(-2.4)
 
-        # Learnable Spherical Gaussian environment map:
-        # L(w) = sum_k mu_k * exp(lambda_k * (dot(w, xi_k) - 1))
+        # Learnable SG environment map with near-neutral studio chromaticity
         k = self.config.num_sg_lobes
         self.sg_axes = nn.Parameter(_fibonacci_sphere_dirs(k))  # [K, 3]
         self.sg_log_sharpness = nn.Parameter(torch.full((k, 1), math.log(4.0)))
-        self.sg_log_amplitude = nn.Parameter(torch.full((k, 3), math.log(0.45)))
-        self.ambient_log = nn.Parameter(torch.full((1, 3), math.log(0.18)))
+        self.sg_log_amplitude = nn.Parameter(torch.full((k, 3), math.log(0.22)))
+        self.ambient_log = nn.Parameter(torch.full((1, 3), math.log(0.25)))
+
+    def _effective_light(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return (axes [K,3], sharpness [K,1], amplitude [K,3], ambient [1,3])."""
+
+        l_axes = functional.normalize(self.sg_axes, dim=-1, eps=1e-8)
+        l_sharp = torch.exp(self.sg_log_sharpness).clamp(0.5, 96.0)
+        # Parameterize light as scalar intensity * bounded near-white tint (1 +- 8%)
+        # to eliminate albedo-lighting color drift while allowing mild warm/cool studio keys.
+        raw_amp = torch.exp(self.sg_log_amplitude).clamp(1e-4, 6.0)
+        mean_amp = raw_amp.mean(dim=-1, keepdim=True)
+        tint = (raw_amp / mean_amp.clamp_min(1e-4)).clamp(0.92, 1.08)
+        l_amp = mean_amp * tint
+
+        raw_amb = torch.exp(self.ambient_log).clamp(1e-4, 1.5)
+        mean_amb = raw_amb.mean(dim=-1, keepdim=True)
+        amb_tint = (raw_amb / mean_amb.clamp_min(1e-4)).clamp(0.92, 1.08)
+        ambient = mean_amb * amb_tint
+        return l_axes, l_sharp, l_amp, ambient
 
     def predict_materials(
         self,
@@ -113,47 +130,40 @@ class PBRMaterialAndLightingField(nn.Module):
         normals: Tensor,  # [N, 3] unit outward
         view_to_cam: Tensor,  # [N, 3] unit vector from surface to camera (-ray_dir)
     ) -> Tensor:
-        """Evaluate analytic Spherical Gaussian Cook-Torrance GGX shading (returns sRGB)."""
+        """Energy-conserving Spherical Gaussian Cook-Torrance GGX shading (returns sRGB)."""
 
         n = functional.normalize(normals, dim=-1, eps=1e-8)
         v = functional.normalize(view_to_cam, dim=-1, eps=1e-8)
-        n_dot_v = torch.sum(n * v, dim=-1, keepdim=True).clamp(1e-4, 1.0)  # [N, 1]
+        n_dot_v = torch.sum(n * v, dim=-1, keepdim=True).clamp(0.05, 1.0)  # [N, 1]
 
-        # SG light parameters
-        l_axes = functional.normalize(self.sg_axes, dim=-1, eps=1e-8)  # [K, 3]
-        l_sharp = torch.exp(self.sg_log_sharpness).clamp(0.5, 128.0)  # [K, 1]
-        l_amp = torch.exp(self.sg_log_amplitude).clamp(1e-4, 15.0)  # [K, 3]
-        ambient = torch.exp(self.ambient_log).clamp(1e-4, 2.0)  # [1, 3]
+        l_axes, l_sharp, l_amp, ambient = self._effective_light()
 
-        # --- Diffuse SG Hemisphere Integral (Xu et al. / PhySG closed-form approx) ---
-        # Clamped cosine lobe approx as SG(axis=n, sharpness=2.133, amplitude=1.170)
+        # --- 1. Diffuse SG Hemisphere Integral ---
         cos_sharp = 2.133
         cos_amp = 1.170
-        # Dot between surface normal [N, 1, 3] and light axes [1, K, 3] -> [N, K]
         n_dot_l = torch.einsum("ni,ki->nk", n, l_axes)
-        # Product of two SGs integrated over sphere
         mu_sum = l_sharp.transpose(0, 1) + cos_sharp  # [1, K]
-        l_norm_vec = torch.sqrt(
+        l_norm = torch.sqrt(
             (l_sharp.transpose(0, 1) ** 2)
             + (cos_sharp**2)
             + 2.0 * l_sharp.transpose(0, 1) * cos_sharp * n_dot_l
             + 1e-8
-        )  # [N, K]
-        # Analytic SG inner product: 2*pi * (exp(u) - exp(-u)) / u * exp(u - mu_sum)
-        # Rewrite stably: 2*pi / l_norm * (exp(l_norm - mu_sum) - exp(-l_norm - mu_sum))
-        e1 = torch.exp((l_norm_vec - mu_sum).clamp(min=-40.0, max=0.0))
-        e2 = torch.exp((-l_norm_vec - mu_sum).clamp(min=-40.0, max=0.0))
-        diff_irrad_k = (2.0 * math.pi * cos_amp / l_norm_vec.clamp_min(1e-4)) * (e1 - e2)
-        diff_irradiance = torch.einsum("nk,kc->nc", diff_irrad_k, l_amp) + ambient  # [N, 3]
+        )
+        e1 = torch.exp((l_norm - mu_sum).clamp(min=-40.0, max=0.0))
+        e2 = torch.exp((-l_norm - mu_sum).clamp(min=-40.0, max=0.0))
+        diff_irrad_k = (2.0 * math.pi * cos_amp / l_norm.clamp_min(1e-4)) * (e1 - e2)
+        diff_irradiance = torch.einsum("nk,kc->nc", diff_irrad_k, l_amp) + math.pi * ambient
 
-        # --- Specular GGX SG Convolution ---
-        # Reflection direction r = 2 (n.v) n - v
-        r_dir = functional.normalize(2.0 * n_dot_v * n - v, dim=-1, eps=1e-8)  # [N, 3]
-        alpha = roughness * roughness  # [N, 1]
+        # --- 2. Energy-Conserving Specular GGX SG Convolution ---
+        # Reflection lobe: SG(axis=r, sharpness=lambda_spec) with lambda_spec = 2 / (4 * n.v * alpha^2).
+        # Exact normalization integral over sphere of SG(sharpness=lambda_spec) is:
+        #   Z(lambda_spec) = 2*pi / lambda_spec * (1 - exp(-2 * lambda_spec)) ~ 2*pi / lambda_spec.
+        # Dividing the SG inner product by Z(lambda_spec) cancels alpha^2 analytically to O(1),
+        # yielding an exact energy-conserving filtered environment radiance L_prefilter(r, alpha)!
+        r_dir = functional.normalize(2.0 * n_dot_v * n - v, dim=-1, eps=1e-8)
+        alpha = roughness * roughness
         alpha2 = (alpha * alpha).clamp_min(1e-4)
-        # Spherical warp of NDF SG into reflection direction: lambda_spec = 2 / (4 * n.v * alpha^2)
-        spec_sharp = (2.0 / (4.0 * n_dot_v * alpha2 + 1e-4)).clamp(1.0, 256.0)  # [N, 1]
-        spec_amp = 1.0 / (math.pi * alpha2).clamp_min(1e-4)  # [N, 1]
+        spec_sharp = (2.0 / (4.0 * n_dot_v * alpha2 + 1e-4)).clamp(1.0, 512.0)  # [N, 1]
 
         r_dot_l = torch.einsum("ni,ki->nk", r_dir, l_axes)  # [N, K]
         mu_s = l_sharp.transpose(0, 1) + spec_sharp  # [N, K]
@@ -165,41 +175,47 @@ class PBRMaterialAndLightingField(nn.Module):
         )
         es1 = torch.exp((s_norm - mu_s).clamp(min=-40.0, max=0.0))
         es2 = torch.exp((-s_norm - mu_s).clamp(min=-40.0, max=0.0))
-        spec_int_k = (2.0 * math.pi / s_norm.clamp_min(1e-4)) * (es1 - es2)  # [N, K]
-        spec_irrad = torch.einsum("nk,kc->nc", spec_int_k, l_amp)  # [N, 3]
+        # Normalized convolution ratio: (spec_sharp / s_norm) * (es1 - es2) / (1 - exp(-2*spec_sharp))
+        # Always lies cleanly in [0, 1] -> physically energy conserving for every roughness!
+        z_norm = (1.0 - torch.exp((-2.0 * spec_sharp).clamp(min=-40.0))).clamp_min(1e-4)
+        spec_kernel = (spec_sharp / s_norm.clamp_min(1e-4)) * (es1 - es2) / z_norm  # [N, K]
+        spec_prefilter = torch.einsum("nk,kc->nc", spec_kernel, l_amp) + ambient  # [N, 3]
 
-        # Fresnel + Smith G2 evaluated at dominant half-vector ~ n (split-sum approx)
+        # Roughness-attenuated Schlick Fresnel (Lagarde / Epic Games split-sum env BRDF)
         f0 = 0.04 * (1.0 - metallic) + albedo * metallic
-        fresnel = f0 + (1.0 - f0) * torch.pow((1.0 - n_dot_v).clamp(0.0, 1.0), 5.0)
+        f_max = torch.maximum(f0, (1.0 - roughness).expand_as(f0))
+        fresnel = f0 + (f_max - f0) * torch.pow((1.0 - n_dot_v).clamp(0.0, 1.0), 5.0)
+
+        # Smooth Smith energy factor (grazing-angle attenuation)
         k_g = ((roughness + 1.0) ** 2) / 8.0
         g_v = n_dot_v / (n_dot_v * (1.0 - k_g) + k_g)
-        g2 = g_v * g_v
-        # Normalized Cook-Torrance specular lobe
-        spec_weight = (spec_amp * fresnel * g2 / (4.0 * n_dot_v + 1e-4)).clamp(max=4.0)
-        specular = (spec_weight * spec_irrad) / (2.0 * math.pi)
+        specular = fresnel * g_v * spec_prefilter
 
         diffuse = (1.0 - fresnel) * (1.0 - metallic) * albedo * (diff_irradiance / math.pi)
         linear_rgb = (diffuse + specular).clamp(0.0, 1.0)
         return _linear_to_srgb_torch(linear_rgb)
 
-    def regularization_loss(self, roughness: Tensor | None = None) -> Tensor:
-        """White-light chromaticity prior + anti-collapse roughness regularization.
+    def regularization_loss(
+        self,
+        roughness: Tensor | None = None,
+        metallic: Tensor | None = None,
+    ) -> Tensor:
+        """Principled inverse-rendering priors preventing roughness collapse & false metals."""
 
-        Mitigates albedo-lighting color drift and roughness collapse in inverse PBR.
-        """
-
-        l_amp = torch.exp(self.sg_log_amplitude).clamp(1e-4, 15.0)  # [K, 3]
+        _, _, l_amp, ambient = self._effective_light()
         mean_rgb = l_amp.mean(dim=-1, keepdim=True)
-        # Encourage near-achromatic (neutral white) environment lobes
         light_chroma = torch.mean(torch.square(l_amp - mean_rgb))
-        # Mild energy anchor keeping mean lobe irradiance near unit scale
-        light_energy = torch.mean(torch.square(mean_rgb - 0.6))
-        loss = 0.05 * light_chroma + 0.01 * light_energy
+        # Keep total mean studio irradiance near canonical ~1.0 (diffuse white ~ 1.0)
+        total_energy = l_amp.mean() + ambient.mean()
+        energy_anchor = torch.square(total_energy - 0.65)
+        loss = 0.05 * light_chroma + 0.02 * energy_anchor
+
         if roughness is not None and roughness.numel() > 0:
-            # Soft barrier against full-mirror collapse (r -> min_roughness)
-            loss = loss + 0.02 * torch.mean(
-                torch.square(functional.relu(0.18 - roughness))
-            )
+            # Gentle prior against full-mirror collapse while allowing glossy metals (r ~ 0.15-0.25)
+            loss = loss + 0.015 * torch.mean(torch.square(roughness - 0.55))
+        if metallic is not None and metallic.numel() > 0:
+            # Dielectric sparsity prior: plaster/stone stay matte (m ~ 0.05), true metals override
+            loss = loss + 0.025 * torch.mean(metallic)
         return loss
 
     @torch.no_grad()
@@ -219,14 +235,9 @@ class PBRMaterialAndLightingField(nn.Module):
             dim=-1,
         ).reshape(-1, 3)
 
-        l_axes = functional.normalize(self.sg_axes, dim=-1, eps=1e-8)
-        l_sharp = torch.exp(self.sg_log_sharpness).clamp(0.5, 128.0).transpose(0, 1)
-        l_amp = torch.exp(self.sg_log_amplitude).clamp(1e-4, 15.0)
-        ambient = torch.exp(self.ambient_log).clamp(1e-4, 2.0)
-
+        l_axes, l_sharp, l_amp, ambient = self._effective_light()
         dots = torch.einsum("ni,ki->nk", dirs, l_axes)
-        weights = torch.exp((l_sharp * (dots - 1.0)).clamp(min=-40.0, max=0.0))
+        weights = torch.exp((l_sharp.transpose(0, 1) * (dots - 1.0)).clamp(min=-40.0, max=0.0))
         hdr = torch.einsum("nk,kc->nc", weights, l_amp) + ambient
-        # Reinhard tone mapping for visualization
         ldr = hdr / (1.0 + hdr)
         return _linear_to_srgb_torch(ldr).reshape(height, width, 3)

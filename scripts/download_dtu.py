@@ -60,14 +60,23 @@ def download_scan(scan: str, out_root: Path, *, workers: int = 8) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--scans", nargs="+", default=["scan65", "scan122"])
+    parser = argparse.ArgumentParser(
+        description="Download preprocessed real-world DTU MVS scans (images, masks, cameras.npz) from Hugging Face.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--scans",
+        nargs="+",
+        default=["scan65", "scan122"],
+        help="DTU scan IDs to download (e.g. scan65, scan122)",
+    )
     parser.add_argument(
         "--output-root",
         type=Path,
         default=PROJECT_ROOT / "data" / "raw" / "dtu",
+        help="Local destination directory for DTU scans",
     )
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent download threads")
     args = parser.parse_args()
 
     out_root = args.output_root.resolve()

@@ -1,3 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "variational-level-set-vision-graphics"
+version = "1.0.0"
+description = "Research-grade CV-CG variational neural SDF reconstruction, inverse PBR relighting, and watertight smooth-boolean CSG pipeline."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "safetensors>=0.4",
+    "scikit-image>=0.22",
+    "scipy>=1.11",
+    "torch>=2.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.10",
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
 [tool.ruff]
 target-version = "py312"
 extend-exclude = [

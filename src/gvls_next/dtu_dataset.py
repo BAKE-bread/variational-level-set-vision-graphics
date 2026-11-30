@@ -53,14 +53,23 @@ def decompose_dtu_projection(
 
 
 def _upright_rotation_from_cameras(c2w_all: np.ndarray) -> np.ndarray:
-    """Compute a right-handed 3x3 world rotation mapping mean camera-up to +Z."""
+    """Compute a right-handed 3x3 world rotation mapping DTU tabletop dome pole to +Z.
 
-    mean_up = c2w_all[:, :3, 1].mean(axis=0).astype(np.float64)
-    norm_up = np.linalg.norm(mean_up)
-    if norm_up < 1e-6:
+    In DTU MVS, cameras lie on an upper hemisphere above the tabletop looking downward,
+    so mean normalized camera position points along the true tabletop normal (+Z),
+    whereas mean camera-up is tilted ~80 deg sideways toward the table.
+    """
+
+    positions = c2w_all[:, :3, 3].astype(np.float64)
+    pos_norms = np.linalg.norm(positions, axis=1, keepdims=True)
+    unit_pos = positions / np.maximum(pos_norms, 1e-8)
+    dome_pole = unit_pos.mean(axis=0)
+    pole_norm = np.linalg.norm(dome_pole)
+    if pole_norm < 1e-6:
         return np.eye(3, dtype=np.float32)
-    z_axis = mean_up / norm_up
-    # Choose horizontal X axis perpendicular to z_axis aligned with mean camera right
+    z_axis = dome_pole / pole_norm
+
+    # Choose horizontal X axis perpendicular to tabletop normal aligned with mean camera right
     mean_right = c2w_all[:, :3, 0].mean(axis=0).astype(np.float64)
     x_axis = mean_right - np.dot(mean_right, z_axis) * z_axis
     if np.linalg.norm(x_axis) < 1e-6:
@@ -68,7 +77,6 @@ def _upright_rotation_from_cameras(c2w_all: np.ndarray) -> np.ndarray:
         x_axis = x_axis - np.dot(x_axis, z_axis) * z_axis
     x_axis /= np.linalg.norm(x_axis)
     y_axis = np.cross(z_axis, x_axis)
-    # Rows are new basis vectors expressed in old world -> p_new = R_align @ p_old
     r_align = np.stack((x_axis, y_axis, z_axis), axis=0)
     return r_align.astype(np.float32)
 

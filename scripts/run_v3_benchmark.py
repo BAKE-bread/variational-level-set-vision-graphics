@@ -1,7 +1,8 @@
-"""Run v3 Precision + Inverse PBR + Smooth-Boolean CSG + Real-World DTU benchmark suite."""
+"""Run the gvls_next Inverse PBR + Smooth-Boolean CSG + Real-World DTU + Mic benchmark suite."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -9,8 +10,78 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BLENDER = Path(r"C:\Program Files\Blender Foundation\Blender 4.1\blender.exe")
-OUT_ROOT = PROJECT_ROOT / "artifacts" / "gvls_next_v3"
+BLENDER_DEFAULT = Path(r"C:\Program Files\Blender Foundation\Blender 4.1\blender.exe")
+OUT_ROOT_DEFAULT = PROJECT_ROOT / "artifacts" / "gvls_next_v4_final"
+
+
+def _default_jobs() -> list[dict[str, Any]]:
+    return [
+        # 1. Mic: Pinhole-aware wire-mesh grille + 2048^3 hash + 320^3 mesh + calibrated Inverse PBR
+        {
+            "name": "mic_final",
+            "scene": "mic",
+            "dataset_type": "nerf",
+            "dataset_root": PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
+            "iterations": 6000,
+            "hash_max_res": 2048,
+            "mesh_resolution": 320,
+            "enable_pbr": True,
+            "smooth_csg": False,
+            "relight": True,
+        },
+        # 2. Materials: Ultimate specular/metallic/roughness diversity Inverse PBR stress test
+        {
+            "name": "materials_final",
+            "scene": "materials",
+            "dataset_type": "nerf",
+            "dataset_root": PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
+            "iterations": 5500,
+            "hash_max_res": 1024,
+            "mesh_resolution": 256,
+            "enable_pbr": True,
+            "smooth_csg": False,
+            "relight": True,
+        },
+        # 3. Lego: Patch NCC + Calibrated Inverse PBR + Newton + Smooth-Boolean CSG + Relighting
+        {
+            "name": "lego_final",
+            "scene": "lego",
+            "dataset_type": "nerf",
+            "dataset_root": PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
+            "iterations": 6000,
+            "hash_max_res": 1024,
+            "mesh_resolution": 256,
+            "enable_pbr": True,
+            "smooth_csg": True,
+            "relight": True,
+        },
+        # 4. Real-World DTU scan122 (Stone Owl): Level upright alignment + floater pruning + matte PBR
+        {
+            "name": "dtu_scan122_owl_final",
+            "scene": "scan122",
+            "dataset_type": "dtu",
+            "dataset_root": PROJECT_ROOT / "data" / "raw" / "dtu",
+            "iterations": 5500,
+            "hash_max_res": 1024,
+            "mesh_resolution": 256,
+            "enable_pbr": True,
+            "smooth_csg": False,
+            "relight": True,
+        },
+        # 5. Real-World DTU scan65 (Skull): Real DSLR scan + level upright + floater pruning + PBR
+        {
+            "name": "dtu_scan65_skull_final",
+            "scene": "scan65",
+            "dataset_type": "dtu",
+            "dataset_root": PROJECT_ROOT / "data" / "raw" / "dtu",
+            "iterations": 5500,
+            "hash_max_res": 1024,
+            "mesh_resolution": 256,
+            "enable_pbr": True,
+            "smooth_csg": False,
+            "relight": True,
+        },
+    ]
 
 
 def _run(cmd: list[str]) -> None:
@@ -19,57 +90,62 @@ def _run(cmd: list[str]) -> None:
 
 
 def main() -> int:
-    OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    jobs: list[dict[str, Any]] = [
-        # 1. Lego v3: Patch NCC + Free-Space + Orientation + Inverse PBR + Newton + Smooth-Boolean CSG + Relighting
-        {
-            "name": "lego_v3_pbr",
-            "scene": "lego",
-            "dataset_type": "nerf",
-            "dataset_root": PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
-            "iterations": 6000,
-            "enable_pbr": True,
-            "smooth_csg": True,
-            "relight": True,
-        },
-        # 2. Materials v3: Ultimate specular/metallic Inverse PBR + Relighting stress test
-        {
-            "name": "materials_v3_pbr",
-            "scene": "materials",
-            "dataset_type": "nerf",
-            "dataset_root": PROJECT_ROOT / "data" / "raw" / "nerf_synthetic",
-            "iterations": 5500,
-            "enable_pbr": True,
-            "smooth_csg": False,
-            "relight": True,
-        },
-        # 3. Real-World DTU scan65 (Skull): Real DSLR photos, specular bone, deep cavities
-        {
-            "name": "dtu_scan65_skull",
-            "scene": "scan65",
-            "dataset_type": "dtu",
-            "dataset_root": PROJECT_ROOT / "data" / "raw" / "dtu",
-            "iterations": 5500,
-            "enable_pbr": True,
-            "smooth_csg": False,
-            "relight": True,
-        },
-        # 4. Real-World DTU scan122 (Stone Owl): Intricate carved feathers & open book pages
-        {
-            "name": "dtu_scan122_owl",
-            "scene": "scan122",
-            "dataset_type": "dtu",
-            "dataset_root": PROJECT_ROOT / "data" / "raw" / "dtu",
-            "iterations": 5500,
-            "enable_pbr": True,
-            "smooth_csg": False,
-            "relight": True,
-        },
-    ]
+    all_jobs = _default_jobs()
+    job_names = [j["name"] for j in all_jobs]
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the gvls_next benchmark suite (Mic wire-mesh grille, Materials PBR, "
+            "Lego PBR + Smooth CSG, and Real-World DTU scans) with optional Blender Cycles rendering."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--jobs",
+        nargs="+",
+        choices=job_names,
+        default=job_names,
+        help="Subset of benchmark jobs to execute",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=OUT_ROOT_DEFAULT,
+        help="Root directory for benchmark outputs and summary JSON",
+    )
+    parser.add_argument(
+        "--blender",
+        type=Path,
+        default=BLENDER_DEFAULT,
+        help="Path to Blender 4.1 executable for Cycles studio and PBR relighting renders",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        help="Optional iteration count override applied to all selected jobs",
+    )
+    parser.add_argument(
+        "--skip-render",
+        action="store_true",
+        help="Skip Blender studio and relighting renders even if Blender is installed",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("cuda", "cpu"),
+        default="cuda",
+        help="Torch execution device",
+    )
+    args = parser.parse_args()
+
+    out_root = args.output_root.resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    selected = [j for j in all_jobs if j["name"] in set(args.jobs)]
+    blender = args.blender
 
     summary: dict[str, Any] = {}
-    for job in jobs:
-        job_dir = OUT_ROOT / job["name"]
+    for job in selected:
+        job_dir = out_root / job["name"]
+        iters = args.iterations if args.iterations is not None else int(job["iterations"])
         print(f"\n==================== JOB: {job['name']} ====================", flush=True)
         cmd = [
             sys.executable,
@@ -83,19 +159,23 @@ def main() -> int:
             "--output-dir",
             str(job_dir),
             "--iterations",
-            str(job["iterations"]),
+            str(iters),
             "--ray-batch-size",
             "1024",
             "--train-image-size",
             "800",
+            "--hash-max-res",
+            str(job["hash_max_res"]),
             "--mesh-resolution",
-            "256",
+            str(job["mesh_resolution"]),
             "--newton-steps",
             "3",
+            "--min-component-area",
+            "0.005",
             "--eval-views",
             "15" if job["dataset_type"] == "nerf" else "6",
             "--device",
-            "cuda",
+            args.device,
         ]
         if job["enable_pbr"]:
             cmd.append("--enable-pbr")
@@ -104,11 +184,10 @@ def main() -> int:
         _run(cmd)
 
         recon_glb = job_dir / "assets" / f"{job['scene']}_reconstructed.glb"
-        if BLENDER.is_file() and recon_glb.is_file():
-            # Studio Color + Clay + Multiview
+        if not args.skip_render and blender.is_file() and recon_glb.is_file():
             _run(
                 [
-                    str(BLENDER),
+                    str(blender),
                     "--background",
                     "--factory-startup",
                     "--python-exit-code",
@@ -128,11 +207,10 @@ def main() -> int:
                     "CYCLES",
                 ]
             )
-            # True PBR 3-Rig Relighting Showcase
             if job["relight"]:
                 _run(
                     [
-                        str(BLENDER),
+                        str(blender),
                         "--background",
                         "--factory-startup",
                         "--python-exit-code",
@@ -151,10 +229,10 @@ def main() -> int:
                     ]
                 )
         edited_glb = job_dir / "assets" / f"{job['scene']}_edited.glb"
-        if BLENDER.is_file() and edited_glb.is_file():
+        if not args.skip_render and blender.is_file() and edited_glb.is_file():
             _run(
                 [
-                    str(BLENDER),
+                    str(blender),
                     "--background",
                     "--factory-startup",
                     "--python-exit-code",
@@ -179,22 +257,22 @@ def main() -> int:
         if rep_path.is_file():
             summary[job["name"]] = json.loads(rep_path.read_text(encoding="utf-8"))
 
-    (OUT_ROOT / "v3_benchmark_summary.json").write_text(
+    (out_root / "benchmark_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    print("\n==================== V3 BENCHMARK COMPLETE ====================", flush=True)
+    print("\n==================== BENCHMARK COMPLETE ====================", flush=True)
     for name, rec in summary.items():
         val = rec.get("val_evaluation", {})
         qual = rec.get("reconstructed_asset", {}).get("quality", {})
         topo = rec.get("reconstructed_asset", {}).get("topology", {})
         print(
-            f"{name:18s} | PSNR={val.get('psnr_mean', 0):.2f} dB | "
+            f"{name:22s} | PSNR={val.get('psnr_mean', 0):.2f} dB | "
             f"valIoU={val.get('silhouette_iou_mean', 0):.4f} | "
             f"BF@2px={val.get('boundary_f_score_2px_mean', 0):.4f} | "
             f"eik={qual.get('eikonal_abs_error_mean', 0):.4f} | "
-            f"zero_before={qual.get('neural_zero_residual_before', 0):.5f} -> "
-            f"after={qual.get('neural_zero_residual_after', 0):.5f} | "
+            f"nrmAlign={qual.get('normal_alignment_mean', 0):.4f} | "
+            f"comps={topo.get('connected_components')} | "
             f"watertight={topo.get('watertight')}",
             flush=True,
         )

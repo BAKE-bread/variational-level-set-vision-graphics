@@ -29,6 +29,7 @@ class RayColorBatch:
     view_ids: Tensor | None = None  # int64[N]
     ys: Tensor | None = None  # int64[N]
     xs: Tensor | None = None  # int64[N]
+    is_pinhole: Tensor | None = None  # bool[N] sub-pixel wire-mesh internal pores
 
 
 class RGBASceneDataset:
@@ -103,13 +104,20 @@ class RGBASceneDataset:
         ).unsqueeze(1).contiguous()
         self.neighbor_views = precompute_neighbor_views(self.c2w, k_neighbors=3)
 
-        # Precompute silhouette boundary pixels (alpha transition ring) for focused sampling
+        # Precompute silhouette boundary pixels & internal sub-3px screen pinholes
+        # (protects fine woven wire-mesh screens like Mic grille from Swiss-cheese cratering)
         alpha_f = self.rgba_u8[..., 3].to(torch.float32) / 255.0
         fg = alpha_f > 0.5
         fg_f = fg.to(torch.float32).unsqueeze(1)
         dil = torch.nn.functional.max_pool2d(fg_f, kernel_size=5, stride=1, padding=2)
         ero = -torch.nn.functional.max_pool2d(-fg_f, kernel_size=5, stride=1, padding=2)
         boundary = (dil - ero).squeeze(1) > 0.5
+        # Morphological closing (dilate 7x7 then erode 7x7) fills only tiny <=3px screen pores
+        dil7 = torch.nn.functional.max_pool2d(fg_f, kernel_size=7, stride=1, padding=3)
+        closed7 = (
+            -torch.nn.functional.max_pool2d(-dil7, kernel_size=7, stride=1, padding=3)
+        ).squeeze(1) > 0.5
+        self.pinhole_mask = closed7 & ~fg
         self.boundary_mask = boundary
         self.boundary_coords = torch.nonzero(boundary, as_tuple=False)  # [M, 3]: (v, y, x)
         self.fg_coords = torch.nonzero(fg, as_tuple=False)  # [K, 3]: (v, y, x)
@@ -227,6 +235,7 @@ class RGBASceneDataset:
         rgb = rgba[:, :3]
         alpha = rgba[:, 3:4]
         is_boundary = self.boundary_mask[view_ids, ys, xs]
+        is_pinhole = self.pinhole_mask[view_ids, ys, xs]
         return RayColorBatch(
             origin=origin,
             direction=direction,
@@ -236,6 +245,7 @@ class RGBASceneDataset:
             view_ids=view_ids,
             ys=ys,
             xs=xs,
+            is_pinhole=is_pinhole,
         )
 
     def view_rays(

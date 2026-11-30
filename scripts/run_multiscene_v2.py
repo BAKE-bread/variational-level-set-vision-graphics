@@ -14,22 +14,27 @@ BLENDER_DEFAULT = Path(r"C:\Program Files\Blender Foundation\Blender 4.1\blender
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Run gvls_next reconstruction and optional Blender Cycles rendering across multiple NeRF Synthetic scenes.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     parser.add_argument(
         "--scenes",
         nargs="+",
         default=["ship", "drums", "mic", "ficus"],
+        help="List of NeRF Synthetic scene names to run",
     )
     parser.add_argument(
         "--output-root",
         type=Path,
         default=PROJECT_ROOT / "artifacts" / "gvls_next_v2",
+        help="Directory where per-scene outputs and multiscene_summary.json are written",
     )
-    parser.add_argument("--iterations", type=int, default=5500)
-    parser.add_argument("--ray-batch-size", type=int, default=1024)
-    parser.add_argument("--mesh-resolution", type=int, default=256)
-    parser.add_argument("--eval-views", type=int, default=25)
-    parser.add_argument("--blender", type=Path, default=BLENDER_DEFAULT)
+    parser.add_argument("--iterations", type=int, default=5500, help="Optimization steps per scene")
+    parser.add_argument("--ray-batch-size", type=int, default=1024, help="Rays sampled per iteration")
+    parser.add_argument("--mesh-resolution", type=int, default=256, help="Marching Cubes resolution")
+    parser.add_argument("--eval-views", type=int, default=25, help="Held-out validation views per scene")
+    parser.add_argument("--blender", type=Path, default=BLENDER_DEFAULT, help="Path to Blender 4.1 executable")
     args = parser.parse_args()
 
     out_root = args.output_root.resolve()

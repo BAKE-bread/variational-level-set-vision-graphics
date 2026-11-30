@@ -20,8 +20,8 @@ class VariationalLossWeights:
 
     rgb: float = 1.0
     silhouette_bce: float = 0.25
-    eikonal: float = 0.16
-    drlse: float = 0.025
+    eikonal: float = 0.28
+    drlse: float = 0.03
     curvature: float = 0.0005
     box_boundary: float = 1.0
     free_space: float = 0.06
@@ -122,6 +122,7 @@ def compute_variational_loss(
     fd_epsilon: float,
     curvature_scale: float = 1.0,
     patch_ncc_loss: Tensor | None = None,
+    is_pinhole: Tensor | None = None,
     global_eikonal_samples: int = 1024,
     boundary_samples: int = 256,
     generator: torch.Generator | None = None,
@@ -141,13 +142,25 @@ def compute_variational_loss(
         else zero
     )
     if model.pbr_field is not None and render.pbr_rgb is not None:
-        pbr_loss = pbr_loss + model.pbr_field.regularization_loss(render.pbr_roughness)
+        pbr_loss = pbr_loss + model.pbr_field.regularization_loss(
+            render.pbr_roughness,
+            render.pbr_metallic,
+        )
 
     pred_sil = render.silhouette.clamp(1e-6, 1.0 - 1e-6)
-    sil_loss = functional.binary_cross_entropy(pred_sil, target_alpha)
+    non_pinhole = (
+        ~is_pinhole if is_pinhole is not None else torch.ones(pred_sil.shape[0], dtype=torch.bool, device=device)
+    )
+    if bool(non_pinhole.any()):
+        sil_loss = functional.binary_cross_entropy(
+            pred_sil[non_pinhole],
+            target_alpha[non_pinhole],
+        )
+    else:
+        sil_loss = zero
 
-    # Free-space carving on background rays (anti-sticking / anti-webbing in thin gaps!)
-    bg_mask = (target_alpha[:, 0] < 0.05) & render.valid
+    # Free-space carving on true background rays (excluding sub-pixel wire-mesh pinholes!)
+    bg_mask = (target_alpha[:, 0] < 0.05) & render.valid & non_pinhole
     if bool(bg_mask.any()):
         free_margin = 0.015 * model.half_extent
         free_space_loss = torch.mean(

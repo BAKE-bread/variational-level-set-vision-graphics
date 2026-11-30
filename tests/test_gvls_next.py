@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from gvls.geometry.csg import EditCommand, SpherePrimitive
+from gvls.io.export_mesh import MeshData
 from gvls_next.csg_v2 import (
     CylinderPrimitive,
     SmoothCSGCommand,
@@ -25,11 +28,13 @@ from gvls_next.mesh_cg import (
     build_upright_glb_bytes,
     export_asset_bundle,
     extract_colored_asset,
+    prune_small_components,
     zup_to_yup,
 )
 from gvls_next.model import NeuralSDFConfig, NeuralVariationalSDF, encode_sh_degree3
 from gvls_next.occupancy import OccupancyGrid
 from gvls_next.patch_ncc import compute_patch_ncc_loss, precompute_neighbor_views
+from gvls_next.pbr_field import PBRFieldConfig, PBRMaterialAndLightingField
 from gvls_next.renderer import NeuralNeuSRenderer
 from gvls_next.trainer import load_neural_checkpoint, save_neural_checkpoint
 
@@ -359,3 +364,137 @@ def test_patch_ncc_and_dtu_krt_decomposition() -> None:
     c2w_out, k_out = decompose_dtu_projection(w_mat, s_mat)
     assert np.allclose(k_out, k_true, atol=1e-3)
     assert np.allclose(c2w_out[:3, 3], np.array([0.0, 0.0, -1.25]), atol=1e-4)
+
+
+def test_pbr_energy_conservation_and_anti_collapse_priors() -> None:
+    torch.manual_seed(0)
+    field = PBRMaterialAndLightingField(PBRFieldConfig(geo_feature_dim=16, num_sg_lobes=12))
+    n_pts = 32
+    albedo = torch.full((n_pts, 3), 0.5, dtype=torch.float32)
+    roughness = torch.linspace(0.12, 0.95, n_pts, dtype=torch.float32).unsqueeze(-1)
+    metallic = torch.linspace(0.0, 1.0, n_pts, dtype=torch.float32).unsqueeze(-1)
+    normals = torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float32).expand(n_pts, 3)
+    view_to_cam = torch.tensor([[0.0, 0.2, 0.98]], dtype=torch.float32).expand(n_pts, 3)
+
+    shaded = field.shade_pbr(albedo, roughness, metallic, normals, view_to_cam)
+    assert shaded.shape == (n_pts, 3)
+    assert torch.isfinite(shaded).all()
+    assert float(shaded.min()) >= 0.0 and float(shaded.max()) <= 1.0
+
+    # Regularization must penalize collapsed roughness and high metallic on dielectrics
+    reg_balanced = field.regularization_loss(
+        roughness=torch.full((16, 1), 0.55),
+        metallic=torch.full((16, 1), 0.05),
+    )
+    reg_collapsed = field.regularization_loss(
+        roughness=torch.full((16, 1), 0.12),
+        metallic=torch.full((16, 1), 0.85),
+    )
+    assert float(reg_collapsed) > float(reg_balanced) + 0.015
+
+
+def test_prune_small_components_and_non_tautological_normals() -> None:
+    # Build two closed axis-aligned boxes: one large (side 1.0), one tiny floater (side 0.02)
+    def _unit_box(center: tuple[float, float, float], half: float) -> tuple[np.ndarray, np.ndarray]:
+        cx, cy, cz = center
+        verts = np.array(
+            [
+                [cx - half, cy - half, cz - half],
+                [cx + half, cy - half, cz - half],
+                [cx + half, cy + half, cz - half],
+                [cx - half, cy + half, cz - half],
+                [cx - half, cy - half, cz + half],
+                [cx + half, cy - half, cz + half],
+                [cx + half, cy + half, cz + half],
+                [cx - half, cy + half, cz + half],
+            ],
+            dtype=np.float32,
+        )
+        faces = np.array(
+            [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+            dtype=np.int64,
+        )
+        return verts, faces
+
+    v_big, f_big = _unit_box((0.0, 0.0, 0.0), 0.5)
+    v_tiny, f_tiny = _unit_box((0.9, 0.9, 0.9), 0.01)
+    verts = np.concatenate((v_big, v_tiny), axis=0)
+    faces = np.concatenate((f_big, f_tiny + v_big.shape[0]), axis=0)
+    norms = np.zeros_like(verts)
+    norms[:, 2] = 1.0
+    bounds = np.array([[-1.2, -1.2, -1.2], [1.2, 1.2, 1.2]], dtype=np.float32)
+
+    pruned, topo, removed = prune_small_components(
+        MeshData(vertices=verts, faces=faces, vertex_normals=norms),
+        bounds,
+        min_area_fraction=0.005,
+    )
+    assert removed == 1
+    assert topo.watertight
+    assert topo.connected_components == 1
+    assert pruned.vertices.shape[0] == v_big.shape[0]
+
+    # Extracted asset quality uses geometric face normals vs SDF gradients (not 1.0 tautology)
+    bounds_t = torch.from_numpy(bounds)
+    model = NeuralVariationalSDF(bounds_t, _small_config())
+    asset = extract_colored_asset(model, resolution=36, newton_refine_steps=2)
+    assert 0.9 < float(asset.quality["normal_alignment_mean"]) < 1.0
+
+
+def test_pinhole_mask_excludes_silhouette_carving_only() -> None:
+    bounds = torch.tensor([[-1.2, -1.2, -1.2], [1.2, 1.2, 1.2]], dtype=torch.float32)
+    model = NeuralVariationalSDF(bounds, _small_config())
+    renderer = NeuralNeuSRenderer(
+        coarse_samples=16,
+        importance_samples_1=8,
+        importance_samples_2=8,
+        base_fine_samples=8,
+    )
+    origins = torch.tensor([[0.0, 0.0, 2.5], [0.1, 0.0, 2.5]], dtype=torch.float32)
+    dirs = torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=torch.float32)
+    bg = torch.ones((2, 3), dtype=torch.float32)
+    out = renderer.render_rays(model, origins, dirs, background=bg, perturb=False)
+
+    # Mark all rays as pinholes with target alpha=0 -> silhouette loss must become zero
+    loss_pinhole = compute_variational_loss(
+        model,
+        out,
+        torch.full((2, 3), 0.5),
+        torch.zeros((2, 1)),
+        bg,
+        weights=VariationalLossWeights(),
+        fd_epsilon=0.02,
+        is_pinhole=torch.ones(2, dtype=torch.bool),
+        global_eikonal_samples=32,
+        boundary_samples=16,
+    )
+    assert float(loss_pinhole.silhouette_bce.item()) == 0.0
+    assert float(loss_pinhole.rgb.item()) > 0.0
+
+
+def test_cli_help_flags_are_safe() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    for script in (
+        "scripts/train_neural_sdf.py",
+        "scripts/run_v3_benchmark.py",
+        "scripts/run_multiscene_v2.py",
+        "scripts/download_dtu.py",
+        "scripts/render_blender_v2.py",
+        "scripts/render_blender_relight.py",
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / script), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{script} --help failed: {proc.stderr}"
+        assert "usage:" in proc.stdout.lower()

@@ -524,6 +524,7 @@ class NeuralSDFTrainer:
                 fd_epsilon=fd_eps,
                 curvature_scale=curv_scale,
                 patch_ncc_loss=ncc_loss,
+                is_pinhole=batch.is_pinhole,
                 generator=self._generator,
             )
 

@@ -22,22 +22,51 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import bpy
 import numpy as np
-from mathutils import Vector
+
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment,misc]
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Studio-grade Blender 4.1 presentation renderer for upright gvls_next GLB assets "
+            "(run via `blender --background --factory-startup --python scripts/render_blender_v2.py -- ...`)."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--asset", type=Path, required=True, help="Path to upright .glb asset")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for hero, clay, and multiview renders")
+    parser.add_argument("--resolution", type=int, default=1024, help="Square hero render resolution (px)")
+    parser.add_argument("--samples", type=int, default=64, help="Cycles or EEVEE sample count")
+    parser.add_argument("--azimuth", type=float, default=-40.0, help="Hero camera azimuth angle (deg)")
+    parser.add_argument("--elevation", type=float, default=26.0, help="Hero camera elevation angle (deg)")
+    parser.add_argument("--engine", choices=("CYCLES", "BLENDER_EEVEE"), default="CYCLES", help="Blender render engine")
+    return parser
 
 
 def _parse_args() -> argparse.Namespace:
+    parser = _build_parser()
+    if bpy is None:
+        if any(flag in sys.argv[1:] for flag in ("-h", "--help")):
+            parser.print_help()
+            raise SystemExit(0)
+        print(
+            "Error: `render_blender_v2.py` must be executed inside Blender's Python runtime.\n"
+            "Example:\n"
+            "  blender --background --factory-startup --python-exit-code 1 "
+            "--python scripts/render_blender_v2.py -- "
+            "--asset <path/to/asset.glb> --output-dir <out_dir>",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     if "--" not in sys.argv:
         raise RuntimeError("arguments must follow Blender's -- separator")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--asset", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--resolution", type=int, default=1024)
-    parser.add_argument("--samples", type=int, default=64)
-    parser.add_argument("--azimuth", type=float, default=-40.0)
-    parser.add_argument("--elevation", type=float, default=26.0)
-    parser.add_argument("--engine", choices=("CYCLES", "BLENDER_EEVEE"), default="CYCLES")
     return parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
 
 
@@ -201,23 +230,36 @@ def _make_vertex_color_material(surface: bpy.types.Object) -> bpy.types.Material
 
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    attrs = list(surface.data.color_attributes)
+    has_pbr_rm = len(attrs) >= 2
+
     vcol = nt.nodes.new("ShaderNodeVertexColor")
-    if surface.data.color_attributes:
-        vcol.layer_name = surface.data.color_attributes[0].name
-
-    emit = nt.nodes.new("ShaderNodeEmission")
-    emit.inputs["Strength"].default_value = 0.65
-    mix = nt.nodes.new("ShaderNodeMixShader")
-    mix.inputs["Fac"].default_value = 0.16
-
-    bsdf.inputs["Roughness"].default_value = 0.55
-    bsdf.inputs["Metallic"].default_value = 0.02
-
+    if attrs:
+        vcol.layer_name = attrs[0].name
     nt.links.new(vcol.outputs["Color"], bsdf.inputs["Base Color"])
-    nt.links.new(vcol.outputs["Color"], emit.inputs["Color"])
-    nt.links.new(bsdf.outputs["BSDF"], mix.inputs[1])
-    nt.links.new(emit.outputs["Emission"], mix.inputs[2])
-    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+    if has_pbr_rm:
+        # True per-vertex PBR GLB: wire COLOR_1 (R=Roughness, G=Metallic) directly
+        vcol_rm = nt.nodes.new("ShaderNodeVertexColor")
+        vcol_rm.layer_name = attrs[1].name
+        sep = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(vcol_rm.outputs["Color"], sep.inputs["Color"])
+        nt.links.new(sep.outputs["Red"], bsdf.inputs["Roughness"])
+        nt.links.new(sep.outputs["Green"], bsdf.inputs["Metallic"])
+        nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    else:
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Strength"].default_value = 0.65
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        mix.inputs["Fac"].default_value = 0.16
+
+        bsdf.inputs["Roughness"].default_value = 0.55
+        bsdf.inputs["Metallic"].default_value = 0.02
+
+        nt.links.new(vcol.outputs["Color"], emit.inputs["Color"])
+        nt.links.new(bsdf.outputs["BSDF"], mix.inputs[1])
+        nt.links.new(emit.outputs["Emission"], mix.inputs[2])
+        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
     return mat
 
 

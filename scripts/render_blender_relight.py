@@ -18,21 +18,50 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import bpy
 import numpy as np
-from mathutils import Vector
+
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment,misc]
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Blender 4.1 Cycles PBR 3-rig relighting showcase for gvls_next GLB assets "
+            "(run via `blender --background --factory-startup --python scripts/render_blender_relight.py -- ...`)."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--asset", type=Path, required=True, help="Path to upright PBR .glb asset (with COLOR_0 and optional COLOR_1)")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for 3 lighting rigs, clay render, and 2x2 showcase")
+    parser.add_argument("--resolution", type=int, default=768, help="Square per-tile resolution (px)")
+    parser.add_argument("--samples", type=int, default=64, help="Cycles ray-tracing samples per pixel")
+    parser.add_argument("--azimuth", type=float, default=-40.0, help="Camera azimuth angle (deg)")
+    parser.add_argument("--elevation", type=float, default=26.0, help="Camera elevation angle (deg)")
+    return parser
 
 
 def _parse_args() -> argparse.Namespace:
+    parser = _build_parser()
+    if bpy is None:
+        if any(flag in sys.argv[1:] for flag in ("-h", "--help")):
+            parser.print_help()
+            raise SystemExit(0)
+        print(
+            "Error: `render_blender_relight.py` must be executed inside Blender's Python runtime.\n"
+            "Example:\n"
+            "  blender --background --factory-startup --python-exit-code 1 "
+            "--python scripts/render_blender_relight.py -- "
+            "--asset <path/to/asset.glb> --output-dir <out_dir>",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     if "--" not in sys.argv:
         raise RuntimeError("arguments must follow Blender's -- separator")
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--asset", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--resolution", type=int, default=768)
-    parser.add_argument("--samples", type=int, default=64)
-    parser.add_argument("--azimuth", type=float, default=-40.0)
-    parser.add_argument("--elevation", type=float, default=26.0)
     return parser.parse_args(sys.argv[sys.argv.index("--") + 1 :])
 
 

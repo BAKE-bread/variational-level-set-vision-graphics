@@ -266,17 +266,111 @@ def project_vertices_to_neural_zero_level(
         return fallback, topo, res_before, res_before
 
 
+def _geometric_vertex_normals(
+    vertices: Float32Array,
+    faces: NDArray[np.int64],
+) -> Float32Array:
+    """Compute area-weighted geometric vertex normals directly from triangle faces."""
+
+    tri = vertices.astype(np.float64, copy=False)[faces]
+    face_n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    v_norm = np.zeros((vertices.shape[0], 3), dtype=np.float64)
+    for corner in range(3):
+        np.add.at(v_norm, faces[:, corner], face_n)
+    lengths = np.linalg.norm(v_norm, axis=1, keepdims=True)
+    v_norm = np.where(lengths > 1e-12, v_norm / np.maximum(lengths, 1e-12), np.array([0.0, 0.0, 1.0]))
+    return np.ascontiguousarray(v_norm, dtype=np.float32)
+
+
+def prune_small_components(
+    mesh: MeshData,
+    bounds: NDArray[np.float32],
+    *,
+    min_area_fraction: float = 0.005,
+) -> tuple[MeshData, TopologyReport, int]:
+    """Remove tiny disconnected exterior noise floaters below min_area_fraction of area.
+
+    Preserves all genuine multi-part scenes (e.g. Materials balls ~8.3% each) while
+    cleanly eliminating stray background mask speckles on real-world DTU scans.
+    """
+
+    if min_area_fraction <= 0.0:
+        return mesh, validate_mesh(mesh, bounds), 0
+
+    n_verts = mesh.vertices.shape[0]
+    parent = np.arange(n_verts, dtype=np.int64)
+
+    def find(i: int) -> int:
+        r = i
+        while int(parent[r]) != r:
+            r = int(parent[r])
+        while int(parent[i]) != i:
+            nxt = int(parent[i])
+            parent[i] = r
+            i = nxt
+        return r
+
+    for a, b, c in mesh.faces:
+        ra, rb, rc = find(int(a)), find(int(b)), find(int(c))
+        if ra != rb:
+            parent[rb] = ra
+            rb = ra
+        if rb != rc:
+            parent[rc] = rb
+
+    tri = mesh.vertices.astype(np.float64)[mesh.faces]
+    face_area = 0.5 * np.linalg.norm(
+        np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1
+    )
+    face_roots = np.fromiter(
+        (find(int(v0)) for v0 in mesh.faces[:, 0]),
+        dtype=np.int64,
+        count=mesh.faces.shape[0],
+    )
+    comp_area: dict[int, float] = {}
+    for root, area in zip(face_roots.tolist(), face_area.tolist(), strict=True):
+        comp_area[root] = comp_area.get(root, 0.0) + area
+
+    if len(comp_area) <= 1:
+        return mesh, validate_mesh(mesh, bounds), 0
+
+    total_area = sum(comp_area.values())
+    largest_root = max(comp_area, key=lambda k: comp_area[k])
+    keep_roots = {
+        root
+        for root, area in comp_area.items()
+        if area / total_area >= min_area_fraction or root == largest_root
+    }
+    pruned_count = len(comp_area) - len(keep_roots)
+    if pruned_count == 0:
+        return mesh, validate_mesh(mesh, bounds), 0
+
+    keep_face_mask = np.fromiter(
+        (int(r) in keep_roots for r in face_roots.tolist()),
+        dtype=np.bool_,
+        count=face_roots.shape[0],
+    )
+    kept_faces = mesh.faces[keep_face_mask]
+    used_verts, inverse = np.unique(kept_faces, return_inverse=True)
+    new_faces = np.ascontiguousarray(inverse.reshape(-1, 3), dtype=np.int64)
+    new_verts = np.ascontiguousarray(mesh.vertices[used_verts], dtype=np.float32)
+    new_norms = np.ascontiguousarray(mesh.vertex_normals[used_verts], dtype=np.float32)
+    pruned_mesh = MeshData(vertices=new_verts, faces=new_faces, vertex_normals=new_norms)
+    return pruned_mesh, validate_mesh(pruned_mesh, bounds), pruned_count
+
+
 def extract_colored_asset(
     model: NeuralVariationalSDF,
     *,
     resolution: int = 256,
     seal_small_cavities: bool = True,
     newton_refine_steps: int = 3,
+    min_component_area_fraction: float = 0.005,
 ) -> ExtractedAsset:
-    """Extract watertight mesh with optional Newton zero-level snapping & PBR/albedo."""
+    """Extract watertight mesh with Newton projection, floater pruning & audited quality."""
 
     raw_sdf = sample_neural_sdf_grid(model, resolution=resolution)
-    sdf, mesh, topology, quality = extract_watertight_mesh(
+    sdf, mesh, topology, _ = extract_watertight_mesh(
         raw_sdf,
         seal_small_cavities=seal_small_cavities,
     )
@@ -289,6 +383,28 @@ def extract_colored_asset(
             sdf,
             steps=newton_refine_steps,
         )
+
+    pruned_components = 0
+    if min_component_area_fraction > 0.0:
+        mesh, topology, pruned_components = prune_small_components(
+            mesh,
+            sdf.spec.bounds,
+            min_area_fraction=min_component_area_fraction,
+        )
+
+    # Audit the ACTUAL final exported mesh (post-Newton + post-pruning) with non-tautological
+    # geometric face-weighted normals compared against SDF gradients.
+    geom_normals = _geometric_vertex_normals(mesh.vertices, mesh.faces)
+    quality = asdict(
+        evaluate_mesh_sdf_quality(
+            sdf,
+            mesh.vertices,
+            mesh.faces,
+            geom_normals,
+        )
+    )
+    quality["pruned_floater_components"] = pruned_components
+    if res_before is not None and res_after is not None:
         quality["neural_zero_residual_before"] = res_before
         quality["neural_zero_residual_after"] = res_after
 
