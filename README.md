@@ -21,10 +21,9 @@ The geometry contract assumes one calibrated, rigid, opaque, closed object insid
 
 The validated baseline is:
 
-- Windows, Python 3.12.13
+- Python 3.12.13
 - PyTorch 2.5.1 and torchvision 0.20.1
 - CUDA 12.4
-- NVIDIA RTX 4080 SUPER with 16 GB VRAM
 
 Install the locked dependencies from the repository root:
 
@@ -36,6 +35,8 @@ python -m pip install -r requirements-dev.txt
 ```
 
 ## Dataset
+
+The publicly available dataset exclusively uses the 8 Blender scenes from NeRF Synthetic. The official repository provides data entry points, camera coordinate conventions, and a Blender loader; the public compressed package is approximately 1.68 GB. The 8 scenes are trained one by one, not concurrently in GPU memory. During training, each image is resized to 400×400, while validation and final rendering remain at 800×800. [NeRF official code and data description](https://github.com/bmild/nerf)
 
 Place the official NeRF Synthetic dataset under:
 
@@ -100,12 +101,4 @@ The current frozen repository passes Ruff, mypy over 54 source files, bytecode c
 
 The complete Lego path passes the fixed 192³ geometry, editing, appearance, presentation, and 200-view test gates. In the seven-scene promotion batch, Chair, Hotdog, and Materials pass; Drums, Ficus, Mic, and Ship are explicitly retained because the fixed dense single-SDF representation was falsified for their thin, disconnected, foliage-like, or systematically biased geometry.
 
-The final release archive is intentionally not created. The fixed PyTorch 2.5.1 baseline currently reports 19 unique CVEs, while project policy authorizes only one existing exception. Runtime dependencies and the exact 50-package license closure otherwise pass their gates. See [security_audit.md](security_audit.md) for the binding release status.
-
-## Documentation
-
-- [Project engineering solution](项目总体解决方案.md)
-- [Security and dependency audit](security_audit.md)
-- [Four-scene reconstruction handoff](二次开发_四场景方法重构说明.md)
-- [Development decision log](dev_log.md)
-
+The final release archive is intentionally not created. The fixed PyTorch 2.5.1 baseline currently reports 19 unique CVEs. Runtime dependencies and the exact 50-package license closure otherwise pass their gates.
