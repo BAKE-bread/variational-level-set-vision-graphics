@@ -1,4 +1,4 @@
-"""Read-only audit for the four-scene retention decision."""
+"""Read-only verification for the four-scene retention decision."""
 
 # ruff: noqa: E402
 

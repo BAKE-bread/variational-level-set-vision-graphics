@@ -1,4 +1,4 @@
-"""Read-only audit for one full-view derived scene candidate report."""
+"""Read-only inspection for one full-view derived scene candidate report."""
 
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ def _summary_delta(
 
 
 def validate_scene_candidate_report(path: Path | str) -> dict[str, Any]:
-    """Rehash lineage and recompute geometry, summaries, deltas, and gate."""
+    """Rehash lineage and recompute geometry, summaries, deltas, and check status."""
 
     try:
         resolved = Path(path).resolve(strict=True)

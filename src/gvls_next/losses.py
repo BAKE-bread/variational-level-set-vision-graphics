@@ -169,7 +169,7 @@ def compute_variational_loss(
     else:
         free_space_loss = zero
 
-    # Ref-NeRF / NeuS normal orientation penalty (forbids inverted back-facing dimples!)
+    # Ref-NeRF / NeuS normal orientation penalty (penalizes inverted back-facing surface normals)
     if render.active_grad.shape[0] > 0:
         unit_n = functional.normalize(render.active_grad, dim=-1, eps=1e-8)
         dot_dn = torch.sum(render.active_ray_dirs * unit_n, dim=-1, keepdim=True)

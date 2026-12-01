@@ -1,4 +1,4 @@
-"""Frozen-SDF surface extraction, topology gates, and atomic PLY/GLB export."""
+"""Frozen-SDF surface extraction, topology checks, and atomic PLY/GLB export."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 @dataclass(frozen=True, slots=True)
 class MeshData:
-    """A topology-gated triangle surface in world XYZ coordinates."""
+    """A topology-verified triangle surface in world XYZ coordinates."""
 
     vertices: NDArray[np.float32]
     faces: NDArray[np.int64]

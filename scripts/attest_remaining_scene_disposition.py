@@ -1,4 +1,4 @@
-"""Write and immediately audit the four-scene retention decision."""
+"""Write and verify the four-scene retention decision."""
 
 # ruff: noqa: E402
 

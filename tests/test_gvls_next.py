@@ -187,7 +187,7 @@ def test_mesh_extraction_csg_upright_glb_and_checkpoint_roundtrip(
     assert col_acc["componentType"] == 5126  # float32
     assert col_acc["type"] == "VEC4"
 
-    # Audited CSG edit + export bundle
+    # CSG edit + export bundle
     cmds = (
         EditCommand(
             operation="union",
@@ -198,9 +198,9 @@ def test_mesh_extraction_csg_upright_glb_and_checkpoint_roundtrip(
             primitive=SpherePrimitive(center=(0.6, 0.0, 0.0), radius=0.18),
         ),
     )
-    edited, audit = apply_csg_edit_on_asset(asset, cmds, device="cpu")
+    edited, edit_summary = apply_csg_edit_on_asset(asset, cmds, device="cpu")
     assert edited.topology.watertight
-    assert audit["new_surface_vertex_count"] > 0
+    assert edit_summary["new_surface_vertex_count"] > 0
 
     rep = export_asset_bundle(edited, tmp_path / "export", stem="sphere_edited")
     assert Path(rep["glb_path"]).is_file()

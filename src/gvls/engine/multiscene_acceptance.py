@@ -1,4 +1,4 @@
-"""Frozen geometry preparation and gates for the seven-scene batch."""
+"""Frozen geometry preparation and acceptance checks for the seven-scene batch."""
 
 from __future__ import annotations
 

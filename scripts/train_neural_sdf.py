@@ -346,9 +346,9 @@ def main() -> int:
             extra_report={"csg_edit_audit": edit_audit},
         )
     elif args.with_csg_edit:
-        print("=== Applying audited high-res CSG + DRLSE repair ===", flush=True)
+        print("=== Applying high-res CSG + DRLSE repair ===", flush=True)
         commands = default_csg_commands_for_scene(args.scene, asset.mesh)
-        edited_asset, edit_audit = apply_csg_edit_on_asset(
+        edited_asset, edit_summary = apply_csg_edit_on_asset(
             asset,
             commands,
             device=args.device,
@@ -357,7 +357,7 @@ def main() -> int:
             edited_asset,
             assets_dir,
             stem=f"{args.scene}_edited",
-            extra_report={"csg_edit_audit": edit_audit},
+            extra_report={"csg_edit_audit": edit_summary},
         )
 
     final_payload = {

@@ -1,4 +1,4 @@
-"""Audited retention decisions for unresolved multiscene candidates."""
+"""Verified retention decisions for unresolved multiscene candidates."""
 
 from __future__ import annotations
 

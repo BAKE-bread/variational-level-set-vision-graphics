@@ -1,4 +1,4 @@
-"""Independently audit one completed Blender presentation directory."""
+"""Independently inspect one completed Blender presentation directory."""
 
 from __future__ import annotations
 

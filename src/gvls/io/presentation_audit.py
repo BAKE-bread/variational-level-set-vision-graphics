@@ -1,4 +1,4 @@
-"""Independent audit of a completed Blender presentation directory."""
+"""Independent inspection of a completed Blender presentation directory."""
 
 from __future__ import annotations
 
@@ -204,7 +204,7 @@ def _video_metrics(path: Path, expected_frames: int) -> dict[str, Any]:
 
 
 def audit_presentation_directory(directory: Path | str) -> dict[str, Any]:
-    """Audit one complete render without invoking Blender or modifying its outputs."""
+    """Inspect one complete render without invoking Blender or modifying its outputs."""
 
     try:
         root = Path(directory).resolve(strict=True)

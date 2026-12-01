@@ -1,9 +1,18 @@
-﻿artifacts/
-data/
+﻿# Generated outputs and local datasets (root-anchored so src/gvls/data/ stays tracked)
+/artifacts/
+/data/
+
+# Caches and build outputs
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Editor and OS files
+.DS_Store
+Thumbs.db

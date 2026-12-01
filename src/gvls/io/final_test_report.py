@@ -203,7 +203,7 @@ def validate_final_test_report(
     report_path: Path | str,
     lineage_path: Path | str,
 ) -> dict[str, Any]:
-    """Validate report schema, aggregates, gates, and upstream file hashes."""
+    """Validate report schema, aggregates, check flags, and upstream file hashes."""
 
     path, report = _read(report_path, "final test report")
     if frozenset(report) != _ROOT_KEYS or report.get("schema_version") != 1:

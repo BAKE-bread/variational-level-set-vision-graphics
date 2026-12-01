@@ -1,4 +1,4 @@
-"""Perform the sole read-only audit of an immutable release archive."""
+"""Perform the read-only verification of an immutable release archive."""
 
 from __future__ import annotations
 

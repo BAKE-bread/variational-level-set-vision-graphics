@@ -125,7 +125,7 @@ def extract_watertight_mesh(
     *,
     seal_small_cavities: bool = True,
 ) -> tuple[DenseSDF, MeshData, TopologyReport, dict[str, Any]]:
-    """Sanitize tiny cavities, run Marching Cubes, and audit topology + SDF quality."""
+    """Sanitize tiny cavities, run Marching Cubes, and verify topology + SDF quality."""
 
     working_sdf = sdf
     if seal_small_cavities:
@@ -367,7 +367,7 @@ def extract_colored_asset(
     newton_refine_steps: int = 3,
     min_component_area_fraction: float = 0.005,
 ) -> ExtractedAsset:
-    """Extract watertight mesh with Newton projection, floater pruning & audited quality."""
+    """Extract watertight mesh with Newton projection, floater pruning, and verified metrics."""
 
     raw_sdf = sample_neural_sdf_grid(model, resolution=resolution)
     sdf, mesh, topology, _ = extract_watertight_mesh(
@@ -392,7 +392,7 @@ def extract_colored_asset(
             min_area_fraction=min_component_area_fraction,
         )
 
-    # Audit the ACTUAL final exported mesh (post-Newton + post-pruning) with non-tautological
+    # Evaluate the actual final exported mesh (post-Newton + post-pruning) with non-tautological
     # geometric face-weighted normals compared against SDF gradients.
     geom_normals = _geometric_vertex_normals(mesh.vertices, mesh.faces)
     quality = asdict(
@@ -520,7 +520,7 @@ def apply_csg_edit_on_asset(
     edit_surface_srgb: tuple[float, float, float] = (0.82, 0.85, 0.90),
     seal_small_cavities: bool = True,
 ) -> tuple[ExtractedAsset, dict[str, Any]]:
-    """Apply audited CSG + local DRLSE repair and cleanly transfer surface colors."""
+    """Apply CSG + local DRLSE repair and cleanly transfer surface colors."""
 
     torch_device = torch.device(device)
     phi_t = torch.from_numpy(np.array(source.sdf.phi, copy=True)).to(torch_device)
@@ -559,7 +559,7 @@ def apply_csg_edit_on_asset(
     )
     linear = srgb_to_linear_np(srgb)
 
-    audit = {
+    edit_summary = {
         "commands": [asdict(rec) for rec in edit_result.command_audit],
         "repair": asdict(edit_result.repair_audit),
         "new_surface_vertex_count": int(np.count_nonzero(is_new_surface)),
@@ -575,7 +575,7 @@ def apply_csg_edit_on_asset(
         topology=topology,
         quality=quality,
     )
-    return asset, audit
+    return asset, edit_summary
 
 
 def _pad4(data: bytes, pad_byte: bytes = b"\x00") -> bytes:

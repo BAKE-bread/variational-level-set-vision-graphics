@@ -1,4 +1,4 @@
-"""Read-only audit for a multiscene candidate-promotion report."""
+"""Read-only verification for a multiscene candidate-promotion report."""
 
 # ruff: noqa: E402
 

@@ -252,7 +252,7 @@ def apply_smooth_csg_and_repair(
                 repaired = repair_narrow_band(current, bounds, active_mask=active)
                 repair_changed = int(torch.count_nonzero(repaired != current).item())
 
-    audit = {
+    edit_summary = {
         "schema_version": 2,
         "commands": records,
         "drlse_repair_enabled": drlse_repair,
@@ -260,4 +260,4 @@ def apply_smooth_csg_and_repair(
         "pre_repair_sha256": tensor_sha256(current),
         "post_repair_sha256": tensor_sha256(repaired),
     }
-    return repaired, audit
+    return repaired, edit_summary

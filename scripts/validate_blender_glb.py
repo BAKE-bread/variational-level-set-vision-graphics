@@ -1,4 +1,4 @@
-"""Audit a released GVLS GLB through Blender's standard glTF importer.
+"""Inspect a released GVLS GLB through Blender's standard glTF importer.
 
 Run with Blender rather than CPython::
 

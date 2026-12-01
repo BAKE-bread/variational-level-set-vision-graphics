@@ -210,6 +210,6 @@ def compute_patch_ncc_loss(
     cov = torch.sum(ref_c[textured] * nbr_c[textured], dim=-1)
     ncc = cov / torch.sqrt(ref_var[textured] * nbr_var[textured] + 1e-8)
     ncc = ncc.clamp(-1.0, 1.0)
-    # Robust truncated NCC loss (clamps occluded outlier patches at 1.0)
+    # Truncated NCC loss (clamps occluded outlier patches at 1.0)
     loss_per_patch = (1.0 - ncc).clamp(0.0, 1.0) * 0.5
     return loss_per_patch.mean()

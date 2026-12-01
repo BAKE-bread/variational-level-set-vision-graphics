@@ -86,7 +86,7 @@ class OccupancyGrid:
             self.resolution,
             self.resolution,
         )
-        # Never allow grid to collapse completely
+        # Retain existing grid cells if the current SDF threshold yields an empty mask
         if bool(occ.any()):
             occ_f = occ.to(torch.float32)[None, None]
             occ_f = functional.max_pool3d(occ_f, kernel_size=3, stride=1, padding=1)

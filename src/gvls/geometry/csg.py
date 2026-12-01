@@ -1,4 +1,4 @@
-"""Exact dense-SDF Boolean editing with immutable audit records."""
+"""Exact dense-SDF Boolean editing with immutable edit provenance records."""
 
 from __future__ import annotations
 

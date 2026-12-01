@@ -1,4 +1,4 @@
-"""Render worst silhouette views and audit boundary-loss spatial allocation."""
+"""Render worst silhouette views and inspect boundary-loss spatial allocation."""
 
 # ruff: noqa: E402
 

@@ -1,4 +1,4 @@
-"""Training-lineage audit and read-only validation for batch geometry reports."""
+"""Training-lineage inspection and read-only validation for batch geometry reports."""
 
 from __future__ import annotations
 
@@ -483,7 +483,7 @@ def audit_derived_training_lineage(
     *,
     manifest_sha256: str,
 ) -> dict[str, Any]:
-    """Audit a completed final-scale derivation and its full source lineage."""
+    """Inspect a completed final-scale derivation and its full source lineage."""
 
     directory = Path(scene_directory).resolve(strict=True)
     transfer_path = directory / "configuration_transfer.json"

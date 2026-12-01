@@ -1,4 +1,4 @@
-"""Visibility-gated multi-view vertex appearance for frozen SDF geometry."""
+"""Visibility-weighted multi-view vertex appearance for frozen SDF geometry."""
 
 from __future__ import annotations
 

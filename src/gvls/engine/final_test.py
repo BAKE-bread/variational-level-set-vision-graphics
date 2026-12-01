@@ -1,4 +1,4 @@
-"""Fixed acceptance gate for an untouched NeRF Synthetic test split."""
+"""Fixed test-split evaluation check for an untouched NeRF Synthetic test split."""
 
 from __future__ import annotations
 
